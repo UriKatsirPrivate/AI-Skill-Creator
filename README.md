@@ -4,7 +4,7 @@ AI Skill Creator is a powerful tool designed to help developers and AI engineers
 
 ## Features
 
-- **Dynamic Skill Generation**: Uses Gemini 3.1 Pro and Gemini 3.6 Flash via Vertex AI to generate comprehensive skill artifacts.
+- **Dynamic Skill Generation**: Uses Gemini Helium (`gemini-helium`) via Vertex AI to generate comprehensive skill artifacts.
 - **Hierarchical Visualization**: View your skill's folder structure in a clear, nested tree view.
 - **Firebase Integration**:
   - **Secure Authentication**: Google Sign-in via Firebase Auth.
@@ -14,7 +14,6 @@ AI Skill Creator is a powerful tool designed to help developers and AI engineers
   - **Optional Artifacts**: Generates supporting scripts, references, and assets.
   - **Python Test Scripts**: Provides ready-to-use Python code to test your skill.
 - **Export Capabilities**: Download your entire skill structure as a ZIP archive for local development or deployment.
-- **Model Selection**: Toggle between high-reasoning (Pro) and high-speed (Flash) models.
 
 ## Getting Started
 

@@ -7,7 +7,7 @@ import { generateSkillResponse } from "./server/gemini.ts";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const ALLOWED_MODELS = ["gemini-3.8-flash"] as const;
+const ALLOWED_MODELS = ["gemini-helium"] as const;
 
 const generateRequestSchema = z.object({
   model: z.enum(ALLOWED_MODELS),

@@ -125,7 +125,7 @@ prompt = """${escapePythonString(artifacts.samplePromptText)}"""
 print("Executing prompt using Gemini custom skill rules...\\n")
 
 response = client.models.generate_content(
-    model="gemini-3.8-flash",
+    model="gemini-helium",
     contents=prompt,
     config=types.GenerateContentConfig(
         system_instruction=skill_instructions,
