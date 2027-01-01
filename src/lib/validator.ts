@@ -1,9 +1,7 @@
 import yaml from 'js-yaml';
+import type { OptionalArtifact } from '../types';
 
-export interface OptionalArtifactLike {
-  filePath: string;
-  content: string;
-}
+export type OptionalArtifactLike = OptionalArtifact;
 
 export const PORTABLE_FRONTMATTER_KEYS = new Set([
   'name',
@@ -31,14 +29,66 @@ const SECRET_PATTERNS: { label: string; regex: RegExp }[] = [
   { label: 'Private key block', regex: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
 ];
 
+const UNSCOPED_INTERPRETERS = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'fish',
+  'cmd',
+  'powershell',
+  'pwsh',
+  'python',
+  'python3',
+  'node',
+  'perl',
+  'ruby',
+  'php',
+  'eval',
+  'exec',
+  'curl',
+  'wget',
+  'xargs',
+  'env',
+]);
+
+const SHELL_CHAIN_METACHARS = /(?:;|&&|\|\||\||`|\$\()/;
+const FRONTMATTER_REGEX = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const MAX_FRONTMATTER_BYTES = 16_384;
+const MAX_YAML_ANCHORS_OR_ALIASES = 20;
+
+export interface SkillStats {
+  bodyLines: number;
+  totalLines: number;
+  approxTokens: number;
+  status: 'ok' | 'near' | 'over';
+}
+
+export function computeSkillStats(content: string): SkillStats {
+  if (!content) {
+    return { bodyLines: 0, totalLines: 0, approxTokens: 0, status: 'ok' };
+  }
+  const match = content.match(FRONTMATTER_REGEX);
+  const body = match ? content.slice(match[0].length) : content;
+  const bodyLines = body.trim() ? body.trim().split(/\r?\n/).length : 0;
+  const totalLines = content.split(/\r?\n/).length;
+  const approxTokens = Math.ceil(content.length / 4);
+  const status: SkillStats['status'] =
+    bodyLines > 500 || approxTokens > 5000
+      ? 'over'
+      : bodyLines > 350 || approxTokens > 3500
+        ? 'near'
+        : 'ok';
+  return { bodyLines, totalLines, approxTokens, status };
+}
+
 function stripFencedCodeBlocks(markdown: string): string {
   return markdown.replace(/```[\s\S]*?```/g, '');
 }
 
-function hasUnscopedBash(allowedTools: unknown): boolean {
+function extractAllowedToolEntries(allowedTools: unknown): string[] {
   const entries: string[] = [];
   if (typeof allowedTools === 'string') {
-    // Split on commas or whitespace outside parentheses
     const matches = allowedTools.match(/[A-Za-z0-9_-]+(?:\([^)]*\))?/g);
     if (matches) entries.push(...matches);
   } else if (Array.isArray(allowedTools)) {
@@ -46,10 +96,38 @@ function hasUnscopedBash(allowedTools: unknown): boolean {
       if (typeof item === 'string') entries.push(item.trim());
     }
   }
+  return entries;
+}
+
+export function hasUnscopedBash(allowedTools: unknown): boolean {
+  const entries = extractAllowedToolEntries(allowedTools);
 
   return entries.some((entry) => {
     const trimmed = entry.trim();
-    return /^Bash$/i.test(trimmed) || /^Bash\(\s*\*?\s*\)$/i.test(trimmed);
+    if (/^Bash$/i.test(trimmed)) return true;
+
+    const match = /^Bash\(([\s\S]*)\)$/i.exec(trimmed);
+    if (!match) return false;
+
+    const inner = match[1].trim();
+    if (!inner || inner === '*' || inner === ':*') return true;
+    if (/^\*(?:\s|$)/.test(inner)) return true;
+    if (SHELL_CHAIN_METACHARS.test(inner)) return true;
+
+    // Extract leading command token (strip optional path prefix like /bin/sh or trailing :*)
+    const firstToken = inner.split(/[\s:]+/)[0]?.replace(/^.*\//, '').toLowerCase() ?? '';
+    if (UNSCOPED_INTERPRETERS.has(firstToken)) {
+      // Allow only strictly pinned non-wildcard script invocations if ever needed; flag bare or wildcarded shells/interpreters
+      if (inner.includes('*') || inner.trim().toLowerCase() === firstToken || /^[^ ]+:\*$/.test(inner)) {
+        return true;
+      }
+      // Flag raw shells (sh, bash, zsh, etc.) and eval/exec unconditionally
+      if (['sh', 'bash', 'zsh', 'dash', 'fish', 'cmd', 'powershell', 'pwsh', 'eval', 'exec'].includes(firstToken)) {
+        return true;
+      }
+    }
+
+    return false;
   });
 }
 
@@ -62,26 +140,34 @@ function normalizeRelativePath(filePath: string, expectedName: string): string {
 export function validateSkillMd(
   content: string,
   expectedName: string,
-  optionalArtifacts: OptionalArtifactLike[] = []
+  optionalArtifacts: OptionalArtifact[] = []
 ): string[] {
   const errors: string[] = [];
 
   // Check for frontmatter block (supports LF and CRLF)
-  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  const match = content.match(FRONTMATTER_REGEX);
   if (!match) {
     return ["Missing or malformed YAML frontmatter. It must start on line 1 and be bounded by '---'."];
   }
 
   const yamlString = match[1];
+  if (yamlString.length > MAX_FRONTMATTER_BYTES) {
+    return [`YAML frontmatter exceeds maximum allowed size (${MAX_FRONTMATTER_BYTES} characters).`];
+  }
+  const anchorAliasCount = (yamlString.match(/(?:^|\s)[&*][A-Za-z0-9_-]+/gm) ?? []).length;
+  if (anchorAliasCount > MAX_YAML_ANCHORS_OR_ALIASES) {
+    return ['YAML frontmatter contains too many anchors or aliases.'];
+  }
+
   let parsed: unknown;
   try {
-    parsed = yaml.load(yamlString);
+    parsed = yaml.load(yamlString, { schema: yaml.JSON_SCHEMA });
   } catch {
     return ["Failed to parse YAML frontmatter. Check indentation and quote any values containing a colon (':')."];
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return ["YAML frontmatter must be a key-value mapping."];
+    return ['YAML frontmatter must be a key-value mapping.'];
   }
 
   const frontmatter = parsed as Record<string, unknown>;
@@ -130,7 +216,7 @@ export function validateSkillMd(
       errors.push("Frontmatter 'description' is too short to trigger reliably. State what it does, when to use it, and casual phrases users type.");
     }
     if (/^(?:i\s+(?:am|can|will|help)|you\s+(?:can|will|should))\b/i.test(trimmedDesc)) {
-      errors.push("Write frontmatter 'description' in third person (e.g., \"Reviews...\", not \"I can help...\").");
+      errors.push('Write frontmatter \'description\' in third person (e.g., "Reviews...", not "I can help...").');
     }
     if (
       trimmedDesc.length >= 30 &&
@@ -138,7 +224,7 @@ export function validateSkillMd(
         trimmedDesc
       )
     ) {
-      errors.push("Frontmatter 'description' should explicitly state WHEN to trigger the skill (e.g., \"Use when the user asks...\").");
+      errors.push('Frontmatter \'description\' should explicitly state WHEN to trigger the skill (e.g., "Use when the user asks...").');
     }
   }
 
@@ -149,16 +235,15 @@ export function validateSkillMd(
     );
   }
 
-  // Body checks
+  // Body checks (shared stats helper keeps UI budget and validator aligned)
   const body = content.slice(match[0].length);
-  const bodyLines = body.trim() ? body.trim().split(/\r?\n/).length : 0;
-  if (bodyLines > 500) {
-    errors.push(`SKILL.md body is ${bodyLines} lines. Keep it under 500 lines and move deep details into references/.`);
+  const stats = computeSkillStats(content);
+  if (stats.bodyLines > 500) {
+    errors.push(`SKILL.md body is ${stats.bodyLines} lines. Keep it under 500 lines and move deep details into references/.`);
   }
 
-  const approxTokens = Math.ceil(content.length / 4);
-  if (approxTokens > 5000) {
-    errors.push(`SKILL.md is ~${approxTokens} estimated tokens. Aim for under 5,000 tokens so it stays cheap and survives context compaction.`);
+  if (stats.approxTokens > 5000) {
+    errors.push(`SKILL.md is ~${stats.approxTokens} estimated tokens. Aim for under 5,000 tokens so it stays cheap and survives context compaction.`);
   }
 
   // Check for runtime-specific syntax outside fenced code blocks
@@ -168,7 +253,7 @@ export function validateSkillMd(
       "SKILL.md contains inline '!' shell pre-commands, which are Claude-Code-specific and abort the skill if the command fails. Use portable step instructions or a script in scripts/ instead."
     );
   }
-  if (/\$\{CLAUDE_SKILL_DIR\}/.test(body)) {
+  if (/\$\{CLAUDE_SKILL_DIR\}/.test(nonCodeBody)) {
     errors.push(
       "SKILL.md references '${CLAUDE_SKILL_DIR}', which is Claude-Code-specific. Prefer portable relative paths (e.g., 'scripts/...') for cross-tool compatibility."
     );

@@ -1,4 +1,7 @@
 import { GoogleGenAI, Type } from "@google/genai";
+import type { AllowedModel, ConversationTurn, GenerationStageId } from "../src/types";
+import { extractThoughtPreview, inspectPartialSkillJson } from "../src/lib/streamProgress";
+import { isRateLimitError, withRetry } from "./resilience";
 
 const systemInstruction = `You are an expert AI engineer and Agent Skill Creator following the open Agent Skills specification (agentskills.io), compatible with Gemini CLI, Claude Code, Claude App, Cursor, Codex, and GitHub Copilot.
 Your task is to take a user's use case and dynamically generate all necessary artifacts to build a complete, portable, high-signal Agent Skill along with trigger tests and an evaluation checklist.
@@ -87,27 +90,218 @@ const responseSchema = {
       description: "A concise, scannable Markdown response: 1-2 sentence summary, short bullet list of generated files/key design choices, and 1-2 focused refinement ideas."
     }
   },
-  required: ["skillName", "folderStructure", "skillMdContent", "optionalArtifacts", "samplePromptText", "triggerTests", "evalChecklist", "messageToUser"]
+  required: ["skillName", "folderStructure", "skillMdContent", "optionalArtifacts", "samplePromptText", "triggerTests", "evalChecklist", "messageToUser"],
+  propertyOrdering: ["skillName", "folderStructure", "skillMdContent", "optionalArtifacts", "samplePromptText", "triggerTests", "evalChecklist", "messageToUser"]
 };
 
-export async function generateSkillResponse(model: string, history: any[], message: string): Promise<string> {
-  const ai = new GoogleGenAI({
+export interface StreamProgressEvent {
+  activeStage: GenerationStageId;
+  completedStages: GenerationStageId[];
+  detail: string;
+  thoughtPreview?: string;
+  skillName?: string;
+  artifactFiles: string[];
+  streamedChars: number;
+}
+
+export class EmptyModelResponseError extends Error {
+  readonly code = "EMPTY_RESPONSE" as const;
+
+  constructor(message = "The AI model returned an empty response (it may have been blocked by safety filters).") {
+    super(message);
+    this.name = "EmptyModelResponseError";
+  }
+}
+
+let cachedClient: { key: string; client: GoogleGenAI } | null = null;
+
+function getVertexClient(): GoogleGenAI {
+  const project = process.env.GOOGLE_CLOUD_PROJECT;
+  if (!project) {
+    throw new Error("GOOGLE_CLOUD_PROJECT environment variable must be set");
+  }
+  const location = process.env.GOOGLE_CLOUD_LOCATION || "global";
+  const key = `${project}:${location}`;
+
+  if (cachedClient && cachedClient.key === key) {
+    return cachedClient.client;
+  }
+
+  const client = new GoogleGenAI({
     vertexai: true,
-    project: process.env.GOOGLE_CLOUD_PROJECT,
-    location: process.env.GOOGLE_CLOUD_LOCATION || "global",
+    project,
+    location,
   });
+  cachedClient = { key, client };
+  return client;
+}
 
-  const chat = ai.chats.create({
-    model,
-    config: {
-      systemInstruction,
-      responseMimeType: "application/json",
-      responseSchema,
+export async function generateSkillResponse(
+  model: AllowedModel,
+  history: ConversationTurn[],
+  message: string,
+  signal?: AbortSignal
+): Promise<string> {
+  return withRetry(
+    async () => {
+      const ai = getVertexClient();
+
+      const chat = ai.chats.create({
+        model,
+        config: {
+          systemInstruction,
+          responseMimeType: "application/json",
+          responseSchema,
+        },
+        history,
+      });
+
+      const response = await chat.sendMessage({ message });
+
+      if (typeof response.text !== "string" || !response.text.trim()) {
+        throw new EmptyModelResponseError();
+      }
+
+      return response.text;
     },
-    history,
-  });
+    { signal }
+  );
+}
 
-  const response = await chat.sendMessage({ message });
+export async function generateSkillResponseStream(
+  model: AllowedModel,
+  history: ConversationTurn[],
+  message: string,
+  onProgress: (event: StreamProgressEvent) => void,
+  signal?: AbortSignal
+): Promise<string> {
+  try {
+    return await withRetry(
+      async () => {
+        const ai = getVertexClient();
 
-  return response.text;
+        const chat = ai.chats.create({
+          model,
+          config: {
+            systemInstruction,
+            responseMimeType: "application/json",
+            responseSchema,
+            thinkingConfig: {
+              includeThoughts: true,
+            },
+          },
+          history,
+        });
+
+        onProgress({
+          activeStage: "thinking",
+          completedStages: [],
+          detail: "Analyzing use case & planning skill architecture…",
+          artifactFiles: [],
+          streamedChars: 0,
+        });
+
+        const stream = await chat.sendMessageStream({ message });
+
+        let accumulatedJson = "";
+        let accumulatedThought = "";
+        let lastEmitChars = 0;
+        let lastStage: GenerationStageId = "thinking";
+        let lastDetail = "";
+        let lastThoughtPreview: string | undefined;
+        let lastArtifactCount = 0;
+
+        for await (const chunk of stream) {
+          if (signal?.aborted) {
+            return "";
+          }
+
+          const parts = chunk.candidates?.[0]?.content?.parts ?? [];
+          for (const part of parts) {
+            if (!part.text) continue;
+            if (part.thought) {
+              accumulatedThought += part.text;
+            } else {
+              accumulatedJson += part.text;
+            }
+          }
+
+          const thoughtPreview = extractThoughtPreview(accumulatedThought);
+
+          if (accumulatedJson.length === 0) {
+            if (thoughtPreview && thoughtPreview !== lastThoughtPreview) {
+              lastThoughtPreview = thoughtPreview;
+              onProgress({
+                activeStage: "thinking",
+                completedStages: [],
+                detail: "Reasoning through skill design…",
+                thoughtPreview,
+                artifactFiles: [],
+                streamedChars: 0,
+              });
+            }
+            continue;
+          }
+
+          const parsed = inspectPartialSkillJson(accumulatedJson);
+          const activeStage: GenerationStageId = parsed.activeStage ?? "structure";
+          const completedStages: GenerationStageId[] = ["thinking", ...parsed.completedStages];
+          const detail = parsed.detail || "Generating structured skill artifacts…";
+
+          const changed =
+            activeStage !== lastStage ||
+            detail !== lastDetail ||
+            parsed.artifactFiles.length !== lastArtifactCount ||
+            accumulatedJson.length - lastEmitChars >= 350;
+
+          if (changed) {
+            lastStage = activeStage;
+            lastDetail = detail;
+            lastArtifactCount = parsed.artifactFiles.length;
+            lastEmitChars = accumulatedJson.length;
+            onProgress({
+              activeStage,
+              completedStages: Array.from(new Set(completedStages)),
+              detail,
+              thoughtPreview: lastThoughtPreview,
+              skillName: parsed.skillName,
+              artifactFiles: parsed.artifactFiles,
+              streamedChars: accumulatedJson.length,
+            });
+          }
+        }
+
+        if (signal?.aborted) {
+          return "";
+        }
+
+        if (!accumulatedJson.trim()) {
+          throw new EmptyModelResponseError();
+        }
+
+        return accumulatedJson;
+      },
+      {
+        signal,
+        onRetry: ({ attempt, maxRetries, delayMs, error }) => {
+          const secs = (delayMs / 1000).toFixed(1);
+          const reason = isRateLimitError(error)
+            ? "Rate limited by Vertex AI"
+            : "Temporary Vertex AI error";
+          onProgress({
+            activeStage: "thinking",
+            completedStages: [],
+            detail: `${reason} — retrying in ${secs}s (attempt ${attempt + 1}/${maxRetries + 1})…`,
+            artifactFiles: [],
+            streamedChars: 0,
+          });
+        },
+      }
+    );
+  } catch (err) {
+    if (signal?.aborted) {
+      return "";
+    }
+    throw err;
+  }
 }

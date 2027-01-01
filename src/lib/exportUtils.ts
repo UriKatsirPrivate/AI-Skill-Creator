@@ -1,16 +1,17 @@
-import { SkillArtifacts } from '../types';
+import { DEFAULT_MODEL, SkillArtifacts } from '../types';
 
 export function sanitizeSkillSlug(skillName: string): string {
-  const cleaned = skillName
+  const cleaned = (skillName || '')
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 64);
+    .slice(0, 64)
+    .replace(/-+$/, '');
   return cleaned || 'agent-skill';
 }
 
 export function sanitizeZipPath(rawPath: string): string {
-  return rawPath
+  return (rawPath || '')
     .replace(/^[a-zA-Z]:/, '')
     .split(/[/\\]/)
     .filter((seg) => seg && seg !== '.' && seg !== '..')
@@ -26,27 +27,41 @@ export function resolveArtifactZipPath(skillName: string, filePath: string): str
   const sanitized = sanitizeZipPath(filePath);
   if (!sanitized) return null;
 
-  // Avoid overwriting SKILL.md if the model also listed it in optionalArtifacts
-  if (sanitized.toLowerCase() === 'skill.md' || sanitized.toLowerCase() === `${slug}/skill.md`) {
+  let resolved: string;
+  if (sanitized.startsWith(`${slug}/`)) {
+    resolved = sanitized;
+  } else {
+    // If the model prefixed with a different root matching the raw skillName, normalize it
+    const rawRoot = sanitizeZipPath(skillName);
+    if (rawRoot && sanitized.startsWith(`${rawRoot}/`)) {
+      resolved = `${slug}/${sanitized.slice(rawRoot.length + 1)}`;
+    } else {
+      resolved = `${slug}/${sanitized}`;
+    }
+  }
+
+  // Prevent overwriting the validated SKILL.md regardless of casing or raw-root prefixing
+  if (resolved.toLowerCase() === `${slug}/skill.md`) {
     return null;
   }
 
-  if (sanitized.startsWith(`${slug}/`)) {
-    return sanitized;
-  }
+  return resolved;
+}
 
-  // If the model prefixed with a different root matching the raw skillName, strip it
-  const rawRoot = sanitizeZipPath(skillName);
-  if (rawRoot && sanitized.startsWith(`${rawRoot}/`)) {
-    return `${slug}/${sanitized.slice(rawRoot.length + 1)}`;
-  }
-
-  return `${slug}/${sanitized}`;
+export function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function toPythonJsonLiteral(value: unknown): string {
   // Single-line JSON escaped for embedding inside a Python double-quoted string literal
-  const jsonText = JSON.stringify(value);
+  const jsonText = JSON.stringify(value ?? null);
   const pyEscaped = jsonText
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
@@ -55,20 +70,31 @@ function toPythonJsonLiteral(value: unknown): string {
   return `json.loads("${pyEscaped}")`;
 }
 
-export function buildPythonTestScript(artifacts: SkillArtifacts, model = 'gemini-helium'): string {
-  const slug = sanitizeSkillSlug(artifacts.skillName);
-  const safeTitle = artifacts.skillName.replace(/[\r\n]+/g, ' ');
+export function buildPythonTestScript(artifacts: SkillArtifacts, model: string = DEFAULT_MODEL): string {
+  const skillName = artifacts.skillName || 'agent-skill';
+  const slug = sanitizeSkillSlug(skillName);
+  const scriptFilename = `test_${slug.replace(/-/g, '_')}.py`;
+  const safeTitle = skillName.replace(/[\r\n]+/g, ' ');
+  const skillMdContent = artifacts.skillMdContent ?? '';
+  const samplePromptText = artifacts.samplePromptText ?? '';
   const triggerTests = Array.isArray(artifacts.triggerTests) ? artifacts.triggerTests : [];
   const evalChecklist = Array.isArray(artifacts.evalChecklist) ? artifacts.evalChecklist : [];
 
   return `# Evaluation harness for Agent Skill: ${safeTitle}
 # Tests both questions: (1) Did it open? (trigger accuracy) and (2) Did it obey? (with vs. without skill)
 # Install SDK: pip install google-genai
-# Run:         export GEMINI_API_KEY="your-key" && python3 test_skill.py
-# Optional:    python3 test_skill.py --judge   (also grades responses against the eval checklist)
+# Auth (Vertex AI via ADC):
+#   gcloud auth application-default login
+#   export GOOGLE_CLOUD_PROJECT="your-gcp-project-id"
+#   export GOOGLE_CLOUD_LOCATION="global"
+# Run:
+#   python3 ${scriptFilename}
+# Optional:
+#   python3 ${scriptFilename} --judge   (also grades responses against the eval checklist)
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import sys
@@ -77,8 +103,8 @@ from google.genai import types
 
 MODEL = ${toPythonJsonLiteral(model)}
 SKILL_NAME = ${toPythonJsonLiteral(slug)}
-EMBEDDED_SKILL_MD = ${toPythonJsonLiteral(artifacts.skillMdContent)}
-SAMPLE_PROMPT = ${toPythonJsonLiteral(artifacts.samplePromptText)}
+EMBEDDED_SKILL_MD = ${toPythonJsonLiteral(skillMdContent)}
+SAMPLE_PROMPT = ${toPythonJsonLiteral(samplePromptText)}
 TRIGGER_TESTS = ${toPythonJsonLiteral(triggerTests)}
 EVAL_CHECKLIST = ${toPythonJsonLiteral(evalChecklist)}
 
@@ -124,9 +150,11 @@ def run_trigger_tests(client: genai.Client, frontmatter: str) -> None:
         )
         try:
             decision = json.loads(res.text or "{}")
+            if not isinstance(decision, dict):
+                raise ValueError("Expected JSON object")
             actual = bool(decision.get("trigger"))
-            reason = decision.get("reason", "")
-        except json.JSONDecodeError:
+            reason = str(decision.get("reason", ""))
+        except (json.JSONDecodeError, ValueError):
             actual = False
             reason = f"Unparseable response: {res.text}"
 
@@ -193,7 +221,13 @@ def main() -> int:
     parser.add_argument("--judge", action="store_true", help="Auto-grade with/without responses against the checklist.")
     args = parser.parse_args()
 
-    client = genai.Client()
+    project = os.environ.get("GOOGLE_CLOUD_PROJECT")
+    if not project:
+        print("Error: GOOGLE_CLOUD_PROJECT environment variable must be set for Vertex AI.", file=sys.stderr)
+        return 1
+    location = os.environ.get("GOOGLE_CLOUD_LOCATION", "global")
+
+    client = genai.Client(vertexai=True, project=project, location=location)
     skill_md = load_skill_md()
     frontmatter = extract_frontmatter_summary(skill_md)
 

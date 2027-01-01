@@ -1,13 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateSkillMd } from '../src/lib/validator.ts';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { computeSkillStats, hasUnscopedBash, validateSkillMd } from '../src/lib/validator.ts';
 import {
   buildPythonTestScript,
   getSkillMdZipPath,
   resolveArtifactZipPath,
+  sanitizeSkillSlug,
   sanitizeZipPath,
 } from '../src/lib/exportUtils.ts';
+import { buildTree } from '../src/lib/folderTree.ts';
+import { parseSkillArtifacts } from '../src/lib/skillSchema.ts';
 import { tokenizePythonLines } from '../src/lib/pythonHighlight.ts';
+import { extractThoughtPreview, inspectPartialSkillJson } from '../src/lib/streamProgress.ts';
 
 const VALID_SKILL = `---
 name: review-changes
@@ -168,4 +176,156 @@ test('tokenizePythonLines preserves exact source text and highlights key constru
   assert.ok(lines[2].some((t) => t.type === 'number' && t.value === '42'));
   assert.ok(lines[3].some((t) => t.type === 'string'));
   assert.ok(lines[4].some((t) => t.type === 'string'));
+});
+
+test('inspectPartialSkillJson tracks real stages and ignores keys mentioned inside SKILL.md strings', () => {
+  const partial1 = `{"skillName": "review-changes", "folderStructure": [{"path": "review-changes/SKILL.md", "type": "file"}], "skillMdContent": "Never mention \\"triggerTests\\": [] or \\"optionalArtifacts\\": here`;
+  const p1 = inspectPartialSkillJson(partial1);
+  assert.equal(p1.skillName, 'review-changes');
+  assert.equal(p1.activeStage, 'skill_md');
+  assert.deepEqual(p1.completedStages, ['structure']);
+
+  const partial2 = `${partial1}", "optionalArtifacts": [{"filePath": "review-changes/scripts/check_diff.py", "content": "print(1)"}], "triggerTests": [{"prompt": "is this safe?"`;
+  const p2 = inspectPartialSkillJson(partial2);
+  assert.equal(p2.activeStage, 'evals');
+  assert.deepEqual(p2.artifactFiles, ['review-changes/scripts/check_diff.py']);
+  assert.ok(p2.completedStages.includes('skill_md'));
+  assert.ok(p2.completedStages.includes('artifacts'));
+
+  assert.equal(
+    extractThoughtPreview('**Designing the skill**\nSome details\n**Checking edge cases**\nMore details'),
+    'Checking edge cases'
+  );
+});
+
+test('hasUnscopedBash catches wildcards, shells/interpreters, and shell chaining metacharacters', () => {
+  assert.equal(hasUnscopedBash('Bash'), true);
+  assert.equal(hasUnscopedBash('Bash(*)'), true);
+  assert.equal(hasUnscopedBash('Bash(:*)'), true);
+  assert.equal(hasUnscopedBash('Bash(* *)'), true);
+  assert.equal(hasUnscopedBash('Bash(sh *)'), true);
+  assert.equal(hasUnscopedBash('Bash(bash)'), true);
+  assert.equal(hasUnscopedBash('Bash(python3 *)'), true);
+  assert.equal(hasUnscopedBash('Bash(git status && rm -rf /)'), true);
+  assert.equal(hasUnscopedBash(['Read', 'Bash(git diff *)']), false);
+  assert.equal(hasUnscopedBash('Bash(git diff *) Bash(git status *)'), false);
+});
+
+test('validateSkillMd ignores CLAUDE_SKILL_DIR inside fenced code blocks and shares body-line stats', () => {
+  const migrationSkill = `---
+name: migrate-skill
+description: Migrates legacy Claude skills to portable Agent Skills. Use when the user asks to migrate a skill.
+---
+# Migrate
+
+Replace old paths like:
+\`\`\`bash
+python3 \${CLAUDE_SKILL_DIR}/scripts/run.py
+\`\`\`
+with relative paths.
+`;
+  assert.deepEqual(validateSkillMd(migrationSkill, 'migrate-skill'), []);
+
+  const body495 = Array.from({ length: 495 }, (_, i) => `Line ${i + 1}`).join('\n');
+  const nearLimit = `---
+name: big-skill
+description: Runs comprehensive checks across repositories. Use when the user asks for full checks.
+license: Apache-2.0
+compatibility: All runtimes
+---
+${body495}
+`;
+  const stats = computeSkillStats(nearLimit);
+  assert.equal(stats.bodyLines, 495);
+  assert.ok(stats.totalLines > 500);
+  assert.equal(stats.status, 'near');
+  assert.equal(
+    validateSkillMd(nearLimit, 'big-skill').some((w) => w.includes('under 500 lines')),
+    false
+  );
+});
+
+test('exportUtils prevents SKILL.md overwrite via raw skillName prefix and trailing hyphen truncation', () => {
+  assert.equal(resolveArtifactZipPath('My Skill', 'My Skill/SKILL.md'), null);
+  assert.equal(resolveArtifactZipPath('My Skill', 'My Skill/skill.md'), null);
+  assert.equal(resolveArtifactZipPath('My Skill', 'My Skill/scripts/run.py'), 'my-skill/scripts/run.py');
+  assert.equal(resolveArtifactZipPath('My Skill', ''), null);
+
+  assert.equal(sanitizeSkillSlug('   '), 'agent-skill');
+  // 63 'a's + '-b' -> truncated at 64 would end in '-' unless stripped after slice
+  const slug = sanitizeSkillSlug(`${'a'.repeat(63)}-b`);
+  assert.equal(slug.length, 63);
+  assert.ok(!slug.endsWith('-'));
+});
+
+test('buildPythonTestScript targets Vertex AI, handles undefined fields safely, and compiles with python3', () => {
+  const script = buildPythonTestScript({
+    skillName: 'review-changes',
+    folderStructure: [{ path: 'review-changes/SKILL.md', type: 'file' }],
+    skillMdContent: 'Contains """triple quotes""", \\backslash\\, and \u2028 line sep',
+    optionalArtifacts: [],
+    samplePromptText: undefined as unknown as string,
+    triggerTests: [],
+    evalChecklist: [],
+    messageToUser: 'Done',
+  });
+
+  assert.ok(script.includes('test_review_changes.py'));
+  assert.ok(script.includes('GOOGLE_CLOUD_PROJECT'));
+  assert.ok(script.includes('vertexai=True'));
+  assert.ok(script.includes('isinstance(decision, dict)'));
+
+  const pyCheck = spawnSync('python3', ['--version'], { encoding: 'utf8' });
+  if (pyCheck.status === 0) {
+    const tmpFile = path.join(os.tmpdir(), `ai_skill_creator_test_${Date.now()}.py`);
+    try {
+      fs.writeFileSync(tmpFile, script, 'utf8');
+      const compiled = spawnSync('python3', ['-m', 'py_compile', tmpFile], { encoding: 'utf8' });
+      assert.equal(compiled.status, 0, compiled.stderr);
+    } finally {
+      fs.rmSync(tmpFile, { force: true });
+    }
+  }
+});
+
+test('buildTree ignores empty segments, promotes intermediate files to folders, and sorts folders first', () => {
+  const root = buildTree([
+    { path: 'my-skill/scripts', type: 'file' },
+    { path: '//my-skill//scripts//run.py', type: 'file' },
+    { path: 'my-skill/SKILL.md', type: 'file' },
+  ]);
+
+  assert.equal(root.sortedChildren.length, 1);
+  const skillDir = root.sortedChildren[0];
+  assert.equal(skillDir.name, 'my-skill');
+  assert.equal(skillDir.type, 'folder');
+  assert.equal(skillDir.sortedChildren[0].name, 'scripts');
+  assert.equal(skillDir.sortedChildren[0].type, 'folder');
+  assert.equal(skillDir.sortedChildren[0].sortedChildren[0].name, 'run.py');
+  assert.equal(skillDir.sortedChildren[1].name, 'SKILL.md');
+});
+
+test('parseSkillArtifacts rejects malformed LLM JSON payloads', () => {
+  assert.throws(() => parseSkillArtifacts(JSON.stringify({ skillName: 'x' })));
+  assert.throws(() =>
+    parseSkillArtifacts(
+      JSON.stringify({
+        skillName: 'x',
+        folderStructure: 'not-an-array',
+        skillMdContent: '---',
+        messageToUser: 'hi',
+      })
+    )
+  );
+  const valid = parseSkillArtifacts(
+    JSON.stringify({
+      skillName: 'demo-skill',
+      folderStructure: [{ path: 'demo-skill/SKILL.md', type: 'file' }],
+      skillMdContent: '---\nname: demo-skill\n---\nBody',
+      messageToUser: 'Created skill.',
+    })
+  );
+  assert.equal(valid.skillName, 'demo-skill');
+  assert.deepEqual(valid.optionalArtifacts, []);
+  assert.deepEqual(valid.triggerTests, []);
 });

@@ -1,7 +1,7 @@
 import React, { useState, useMemo, useRef } from 'react';
 import { AnimatePresence, m } from 'motion/react';
 import NumberFlow, { NumberFlowGroup } from '@number-flow/react';
-import { SkillArtifacts } from '../types';
+import { DEFAULT_MODEL, SkillArtifacts } from '../types';
 import {
   Folder,
   File,
@@ -24,7 +24,10 @@ import {
   getSkillMdZipPath,
   resolveArtifactZipPath,
   sanitizeSkillSlug,
+  triggerBlobDownload,
 } from '../lib/exportUtils';
+import { buildTree, type TreeNode } from '../lib/folderTree';
+import { computeSkillStats } from '../lib/validator';
 import { PythonCodeViewer } from './PythonCodeViewer';
 
 interface ArtifactsPanelProps {
@@ -36,48 +39,8 @@ type TabId = 'folder' | 'skill' | 'optional' | 'evals' | 'python';
 
 const TAB_ORDER: TabId[] = ['folder', 'skill', 'optional', 'evals', 'python'];
 
-type TreeNode = {
-  name: string;
-  type: 'folder' | 'file';
-  path: string;
-  children: Record<string, TreeNode>;
-};
-
-function buildTree(items: { path: string; type: string }[]): TreeNode {
-  const root: TreeNode = { name: 'root', type: 'folder', path: '', children: {} };
-
-  items.forEach((item) => {
-    const normalizedPath = item.path.replace(/^\/|\/$/g, '');
-    if (!normalizedPath) return;
-
-    const parts = normalizedPath.split('/');
-    let current = root;
-
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
-      if (!current.children[part]) {
-        current.children[part] = {
-          name: part,
-          type: i === parts.length - 1 ? (item.type as 'folder' | 'file') : 'folder',
-          path: parts.slice(0, i + 1).join('/'),
-          children: {},
-        };
-      } else if (i === parts.length - 1 && item.type === 'file') {
-        current.children[part].type = 'file';
-      }
-      current = current.children[part];
-    }
-  });
-
-  return root;
-}
-
 function TreeView({ node, level = 0 }: { node: TreeNode; level?: number }) {
-  const children = Object.values(node.children).sort((a, b) => {
-    if (a.type === 'folder' && b.type === 'file') return -1;
-    if (a.type === 'file' && b.type === 'folder') return 1;
-    return a.name.localeCompare(b.name);
-  });
+  const children = node.sortedChildren;
 
   if (children.length === 0) return null;
 
@@ -110,10 +73,11 @@ function TreeView({ node, level = 0 }: { node: TreeNode; level?: number }) {
   );
 }
 
-export function ArtifactsPanel({ artifacts, model = 'gemini-helium' }: ArtifactsPanelProps) {
+export function ArtifactsPanel({ artifacts, model = DEFAULT_MODEL }: ArtifactsPanelProps) {
   const [activeTab, setActiveTab] = useState<TabId>('folder');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [isZipping, setIsZipping] = useState(false);
+  const [zipError, setZipError] = useState<string | null>(null);
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
 
   const treeData = useMemo(() => {
@@ -127,16 +91,7 @@ export function ArtifactsPanel({ artifacts, model = 'gemini-helium' }: Artifacts
   }, [artifacts, model]);
 
   const skillStats = useMemo(() => {
-    if (!artifacts) return { lines: 0, approxTokens: 0, status: 'ok' as const };
-    const lines = artifacts.skillMdContent ? artifacts.skillMdContent.split(/\r?\n/).length : 0;
-    const approxTokens = Math.ceil((artifacts.skillMdContent?.length || 0) / 4);
-    const status =
-      lines > 500 || approxTokens > 5000
-        ? ('over' as const)
-        : lines > 350 || approxTokens > 3500
-          ? ('near' as const)
-          : ('ok' as const);
-    return { lines, approxTokens, status };
+    return computeSkillStats(artifacts?.skillMdContent ?? '');
   }, [artifacts]);
 
   const handleCopy = async (text: string, id: string) => {
@@ -188,18 +143,6 @@ export function ArtifactsPanel({ artifacts, model = 'gemini-helium' }: Artifacts
 
   const installTargets: { id: string; label: string; text: string; copyable: boolean }[] = [
     {
-      id: 'claude-project',
-      label: 'Claude Code (Project / Team)',
-      text: `mkdir -p .claude/skills && unzip ~/Downloads/${skillSlug}.zip -d .claude/skills`,
-      copyable: true,
-    },
-    {
-      id: 'claude-personal',
-      label: 'Claude Code (Personal — all projects)',
-      text: `mkdir -p ~/.claude/skills && unzip ~/Downloads/${skillSlug}.zip -d ~/.claude/skills`,
-      copyable: true,
-    },
-    {
       id: 'gemini-project',
       label: 'Gemini CLI (Project / Team)',
       text: `mkdir -p .gemini/skills && unzip ~/Downloads/${skillSlug}.zip -d .gemini/skills`,
@@ -209,6 +152,18 @@ export function ArtifactsPanel({ artifacts, model = 'gemini-helium' }: Artifacts
       id: 'gemini-personal',
       label: 'Gemini CLI (Personal — all projects)',
       text: `mkdir -p ~/.gemini/skills && unzip ~/Downloads/${skillSlug}.zip -d ~/.gemini/skills`,
+      copyable: true,
+    },
+    {
+      id: 'claude-project',
+      label: 'Claude Code (Project / Team)',
+      text: `mkdir -p .claude/skills && unzip ~/Downloads/${skillSlug}.zip -d .claude/skills`,
+      copyable: true,
+    },
+    {
+      id: 'claude-personal',
+      label: 'Claude Code (Personal — all projects)',
+      text: `mkdir -p ~/.claude/skills && unzip ~/Downloads/${skillSlug}.zip -d ~/.claude/skills`,
       copyable: true,
     },
     {
@@ -222,6 +177,7 @@ export function ArtifactsPanel({ artifacts, model = 'gemini-helium' }: Artifacts
   const handleDownloadZip = async () => {
     if (isZipping) return;
     setIsZipping(true);
+    setZipError(null);
     try {
       // Lazy-load JSZip only when the user exports a skill bundle
       const { default: JSZip } = await import('jszip');
@@ -236,14 +192,10 @@ export function ArtifactsPanel({ artifacts, model = 'gemini-helium' }: Artifacts
       });
 
       const blob = await zip.generateAsync({ type: 'blob' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${skillSlug}.zip`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, `${skillSlug}.zip`);
+    } catch (err) {
+      console.error('Failed to build skill ZIP:', err);
+      setZipError('Failed to create ZIP archive. Please try again.');
     } finally {
       setIsZipping(false);
     }
@@ -251,14 +203,7 @@ export function ArtifactsPanel({ artifacts, model = 'gemini-helium' }: Artifacts
 
   const handleDownloadPythonTest = () => {
     const blob = new Blob([pythonCode], { type: 'text/x-python;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `test_${skillSlug.replace(/-/g, '_')}.py`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, `test_${skillSlug.replace(/-/g, '_')}.py`);
   };
 
   return (
@@ -340,6 +285,22 @@ export function ArtifactsPanel({ artifacts, model = 'gemini-helium' }: Artifacts
         </button>
       </div>
 
+      {zipError && (
+        <div
+          role="alert"
+          className="mx-4 mt-3 px-3 py-2 rounded-md bg-red-950/60 border border-red-800/70 text-xs text-red-200 flex items-center justify-between gap-2 shrink-0"
+        >
+          <span>{zipError}</span>
+          <button
+            type="button"
+            onClick={() => setZipError(null)}
+            className="text-red-300 hover:text-white underline text-xs shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       <div className="flex-1 overflow-auto p-4">
         <AnimatePresence mode="wait" initial={false}>
           {activeTab === 'folder' && (
@@ -415,8 +376,10 @@ export function ArtifactsPanel({ artifacts, model = 'gemini-helium' }: Artifacts
                   <span>
                     Precedence when the same skill name exists in multiple scopes:{' '}
                     <strong>Company (managed)</strong> &gt; <strong>Personal</strong> (
+                    <code className="font-mono text-zinc-300">~/.gemini/skills/</code> or{' '}
                     <code className="font-mono text-zinc-300">~/.claude/skills/</code>) &gt;{' '}
                     <strong>Project</strong> (
+                    <code className="font-mono text-zinc-300">.gemini/skills/</code> or{' '}
                     <code className="font-mono text-zinc-300">.claude/skills/</code>).
                   </span>
                 </p>
@@ -442,7 +405,7 @@ export function ArtifactsPanel({ artifacts, model = 'gemini-helium' }: Artifacts
                   </h2>
                   <NumberFlowGroup>
                     <span className="inline-flex items-center gap-1.5 text-xs text-zinc-400 tabular-nums">
-                      <NumberFlow value={skillStats.lines} suffix=" lines" />
+                      <NumberFlow value={skillStats.bodyLines} suffix=" body lines" />
                       <span aria-hidden="true">·</span>
                       <NumberFlow value={skillStats.approxTokens} prefix="~" suffix=" tokens" />
                     </span>

@@ -3,13 +3,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { AnimatePresence, LazyMotion, MotionConfig, domMax, m } from 'motion/react';
 import NumberFlow from '@number-flow/react';
 import { ChatPanel } from './components/ChatPanel';
 import { ArtifactsPanel } from './components/ArtifactsPanel';
-import { ChatMessage, SkillArtifacts } from './types';
-import { generateSkillResponse } from './services/geminiService';
+import {
+  ChatMessage,
+  ConversationTurn,
+  DEFAULT_MODEL,
+  GenerationProgress,
+  SavedSkillDoc,
+  SkillArtifacts,
+} from './types';
+import { ApiError, generateSkillResponseStream } from './services/geminiService';
+import { parseSkillArtifacts } from './lib/skillSchema';
 import { validateSkillMd } from './lib/validator';
 import {
   LogIn,
@@ -24,6 +32,8 @@ import {
   MessageSquare,
   Layers,
   Bot,
+  Save,
+  CheckCircle2,
 } from 'lucide-react';
 import { auth, db, googleProvider } from './firebase';
 import { signInWithPopup, signOut, onAuthStateChanged, User } from 'firebase/auth';
@@ -60,8 +70,7 @@ function formatUserLabel(user: User): string {
 
 function useNativeDialog(
   ref: React.RefObject<HTMLDialogElement | null>,
-  isOpen: boolean,
-  onClose: () => void
+  isOpen: boolean
 ) {
   useEffect(() => {
     const dialog = ref.current;
@@ -100,7 +109,7 @@ function useNativeDialog(
       dialog.removeEventListener('pointerdown', onPointerDown);
       dialog.removeEventListener('pointerup', onPointerUp);
     };
-  }, [ref, onClose]);
+  }, [ref]);
 }
 
 export default function App() {
@@ -109,20 +118,42 @@ export default function App() {
   const [currentArtifacts, setCurrentArtifacts] = useState<SkillArtifacts | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
-  const [savedSkills, setSavedSkills] = useState<any[]>([]);
+  const [savedSkills, setSavedSkills] = useState<SavedSkillDoc[]>([]);
   const [showSavedSkills, setShowSavedSkills] = useState(false);
   const [currentSkillId, setCurrentSkillId] = useState<string | null>(null);
-  const selectedModel = 'gemini-helium';
+  const selectedModel = DEFAULT_MODEL;
   const [authError, setAuthError] = useState<{ code: string; message: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [mobilePane, setMobilePane] = useState<'chat' | 'artifacts'>('chat');
   const [chatWidth, setChatWidth] = useState<number>(DEFAULT_CHAT_WIDTH);
   const [isResizing, setIsResizing] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'saved-partial' | 'error'>('idle');
+  const [generationProgress, setGenerationProgress] = useState<GenerationProgress | null>(null);
 
-  const historyRef = useRef<{ role: string; parts: { text: string }[] }[]>([]);
+  const historyRef = useRef<ConversationTurn[]>([]);
+  const generationIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const savedDialogRef = useRef<HTMLDialogElement>(null);
   const authDialogRef = useRef<HTMLDialogElement>(null);
   const resizeDragRef = useRef<{ startX: number; startWidth: number } | null>(null);
+
+  const cancelActiveGeneration = useCallback(() => {
+    generationIdRef.current += 1;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setIsLoading(false);
+    setGenerationProgress(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const handleWindowResize = () => {
@@ -177,8 +208,8 @@ export default function App() {
     }
   };
 
-  useNativeDialog(savedDialogRef, showSavedSkills, () => setShowSavedSkills(false));
-  useNativeDialog(authDialogRef, Boolean(authError), () => setAuthError(null));
+  useNativeDialog(savedDialogRef, showSavedSkills);
+  useNativeDialog(authDialogRef, Boolean(authError));
 
   const currentOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://skill.genaitools.cloud';
   const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'skill.genaitools.cloud';
@@ -212,9 +243,9 @@ export default function App() {
       const unsubscribe = onSnapshot(
         q,
         (snapshot) => {
-          const skills = snapshot.docs.map((d) => ({
+          const skills: SavedSkillDoc[] = snapshot.docs.map((d) => ({
             id: d.id,
-            ...d.data(),
+            ...(d.data() as Omit<SavedSkillDoc, 'id'>),
           }));
           setSavedSkills(skills);
         },
@@ -242,78 +273,184 @@ export default function App() {
     }
   };
 
+  const handleReset = useCallback(() => {
+    cancelActiveGeneration();
+    setMessages([]);
+    setCurrentArtifacts(null);
+    setCurrentSkillId(null);
+    setSaveStatus('idle');
+    historyRef.current = [];
+  }, [cancelActiveGeneration]);
+
   const handleLogout = async () => {
+    cancelActiveGeneration();
     try {
       await signOut(auth);
-      setMessages([]);
-      setCurrentArtifacts(null);
-      setCurrentSkillId(null);
-      historyRef.current = [];
+      handleReset();
     } catch (error) {
       console.error('Logout error:', error);
     }
   };
 
-  const saveSkillToFirestore = async (newArtifacts: SkillArtifacts) => {
-    if (!user) return;
-    try {
-      const skillData = {
-        skillName: newArtifacts.skillName,
-        folderStructure: JSON.stringify(newArtifacts.folderStructure),
-        skillMdContent: newArtifacts.skillMdContent,
-        optionalArtifacts: JSON.stringify(newArtifacts.optionalArtifacts),
-        samplePromptText: newArtifacts.samplePromptText,
-        triggerTests: JSON.stringify(newArtifacts.triggerTests),
-        evalChecklist: JSON.stringify(newArtifacts.evalChecklist),
-        messageToUser: newArtifacts.messageToUser,
-      };
-
-      if (currentSkillId) {
-        await updateDoc(doc(db, 'skills', currentSkillId), skillData);
-      } else {
-        const docRef = await addDoc(collection(db, 'skills'), {
-          ...skillData,
-          uid: user.uid,
-          createdAt: serverTimestamp(),
-        });
+  const writeSkillPayload = async (
+    payload: Record<string, unknown>,
+    targetUser: User,
+    targetSkillId: string | null,
+    expectedGenerationId?: number
+  ) => {
+    if (targetSkillId) {
+      await updateDoc(doc(db, 'skills', targetSkillId), payload);
+    } else {
+      const docRef = await addDoc(collection(db, 'skills'), {
+        ...payload,
+        uid: targetUser.uid,
+        createdAt: serverTimestamp(),
+      });
+      if (expectedGenerationId === undefined || generationIdRef.current === expectedGenerationId) {
         setCurrentSkillId(docRef.id);
       }
-    } catch (error) {
-      console.error('Error saving skill to Firestore:', error);
+    }
+  };
+
+  const saveSkillToFirestore = async (
+    newArtifacts: SkillArtifacts,
+    targetUser: User | null = user,
+    targetSkillId: string | null = currentSkillId,
+    expectedGenerationId?: number
+  ) => {
+    if (!targetUser) return;
+    if (expectedGenerationId !== undefined && generationIdRef.current !== expectedGenerationId) {
+      return;
+    }
+    setSaveStatus('saving');
+
+    const baseData = {
+      skillName: newArtifacts.skillName,
+      folderStructure: JSON.stringify(newArtifacts.folderStructure),
+      skillMdContent: newArtifacts.skillMdContent,
+      optionalArtifacts: JSON.stringify(newArtifacts.optionalArtifacts),
+      samplePromptText: newArtifacts.samplePromptText,
+      messageToUser: newArtifacts.messageToUser,
+    };
+
+    const fullData = {
+      ...baseData,
+      triggerTests: JSON.stringify(newArtifacts.triggerTests),
+      evalChecklist: JSON.stringify(newArtifacts.evalChecklist),
+    };
+
+    const isStillCurrent = () =>
+      expectedGenerationId === undefined || generationIdRef.current === expectedGenerationId;
+
+    try {
+      await writeSkillPayload(fullData, targetUser, targetSkillId, expectedGenerationId);
+      if (isStillCurrent()) setSaveStatus('saved');
+    } catch (error: any) {
+      // Fallback: if live firestore.rules have not been deployed yet with triggerTests/evalChecklist,
+      // save the base skill fields so the user's work is not lost.
+      if (error?.code === 'permission-denied' || String(error?.message).includes('permission')) {
+        try {
+          await writeSkillPayload(baseData, targetUser, targetSkillId, expectedGenerationId);
+          console.warn(
+            'Firestore rejected triggerTests/evalChecklist; saved base skill fields instead. Publish updated firestore.rules to persist evals.'
+          );
+          if (isStillCurrent()) setSaveStatus('saved-partial');
+          return;
+        } catch (fallbackError) {
+          console.error('Fallback Firestore save failed:', fallbackError);
+        }
+      } else {
+        console.error('Error saving skill to Firestore:', error);
+      }
+      if (isStillCurrent()) setSaveStatus('error');
     }
   };
 
   const handleSendMessage = async (text: string) => {
+    if (!user) {
+      await handleLogin();
+      return;
+    }
+
+    const activeUser = user;
+    const activeSkillId = currentSkillId;
+
+    cancelActiveGeneration();
+    const requestId = generationIdRef.current;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     if (historyRef.current.length === 0 && currentArtifacts) {
       historyRef.current = [
         {
           role: 'user',
-          parts: [{ text: `Load the skill "${currentArtifacts.skillName}" and use it as context for further modifications.` }],
+          parts: [
+            {
+              text: `Load the skill "${currentArtifacts.skillName}" and use it as context for further modifications.`,
+            },
+          ],
         },
         { role: 'model', parts: [{ text: JSON.stringify(currentArtifacts) }] },
       ];
     }
 
+    const requestHistory = [...historyRef.current];
+
     setMessages((prev) => [...prev, { role: 'user', text }]);
     setIsLoading(true);
+    const startedAt = Date.now();
+    setGenerationProgress({
+      activeStage: 'connecting',
+      completedStages: [],
+      detail: 'Sending request to Vertex AI…',
+      artifactFiles: [],
+      streamedChars: 0,
+      startedAt,
+    });
 
     try {
-      const jsonText = await generateSkillResponse(selectedModel, historyRef.current, text);
+      const idToken = await activeUser.getIdToken();
+      if (generationIdRef.current !== requestId) return;
 
-      if (jsonText) {
+      const jsonText = await generateSkillResponseStream(
+        selectedModel,
+        requestHistory,
+        text,
+        (payload) => {
+          if (generationIdRef.current !== requestId) return;
+          setGenerationProgress((prev) => ({
+            ...payload,
+            startedAt: prev?.startedAt ?? startedAt,
+          }));
+        },
+        { idToken, signal: controller.signal }
+      );
+
+      if (generationIdRef.current !== requestId) return;
+
+      if (jsonText && jsonText.trim()) {
         try {
-          const parsed = JSON.parse(jsonText);
+          setGenerationProgress((prev) => ({
+            activeStage: 'validating',
+            completedStages: Array.from(
+              new Set([
+                ...(prev?.completedStages ?? []),
+                'thinking',
+                'structure',
+                'skill_md',
+                'artifacts',
+                'evals',
+                'summary',
+              ])
+            ),
+            detail: 'Validating SKILL.md spec, links & security…',
+            skillName: prev?.skillName,
+            artifactFiles: prev?.artifactFiles ?? [],
+            streamedChars: jsonText.length,
+            startedAt: prev?.startedAt ?? startedAt,
+          }));
 
-          const artifacts: SkillArtifacts = {
-            skillName: parsed.skillName,
-            folderStructure: parsed.folderStructure,
-            skillMdContent: parsed.skillMdContent,
-            optionalArtifacts: parsed.optionalArtifacts || [],
-            samplePromptText: parsed.samplePromptText || 'Please process the following data...',
-            triggerTests: Array.isArray(parsed.triggerTests) ? parsed.triggerTests : [],
-            evalChecklist: Array.isArray(parsed.evalChecklist) ? parsed.evalChecklist : [],
-            messageToUser: parsed.messageToUser,
-          };
+          const artifacts = parseSkillArtifacts(jsonText);
 
           const warnings = validateSkillMd(
             artifacts.skillMdContent,
@@ -321,16 +458,27 @@ export default function App() {
             artifacts.optionalArtifacts
           );
 
+          if (generationIdRef.current !== requestId) return;
+
           setCurrentArtifacts(artifacts);
           historyRef.current = [
-            ...historyRef.current,
+            ...requestHistory,
             { role: 'user', parts: [{ text }] },
             { role: 'model', parts: [{ text: jsonText }] },
           ];
 
-          if (user) {
-            await saveSkillToFirestore(artifacts);
-          }
+          setGenerationProgress((prev) => ({
+            activeStage: 'saving',
+            completedStages: Array.from(new Set([...(prev?.completedStages ?? []), 'validating'])),
+            detail: 'Saving skill to Firestore…',
+            skillName: artifacts.skillName,
+            artifactFiles: prev?.artifactFiles ?? [],
+            streamedChars: jsonText.length,
+            startedAt: prev?.startedAt ?? startedAt,
+          }));
+          await saveSkillToFirestore(artifacts, activeUser, activeSkillId, requestId);
+
+          if (generationIdRef.current !== requestId) return;
 
           setMessages((prev) => [
             ...prev,
@@ -342,7 +490,8 @@ export default function App() {
             },
           ]);
         } catch (parseError) {
-          console.error('Failed to parse JSON response:', parseError);
+          if (generationIdRef.current !== requestId) return;
+          console.error('Failed to parse or validate JSON response:', parseError);
           setMessages((prev) => [
             ...prev,
             {
@@ -351,27 +500,42 @@ export default function App() {
             },
           ]);
         }
+      } else {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: 'model',
+            text: 'The AI returned an empty response (it may have been filtered). Please rephrase your request and try again.',
+          },
+        ]);
       }
-    } catch (error: any) {
+    } catch (error: unknown) {
+      if (
+        generationIdRef.current !== requestId ||
+        (error instanceof Error && error.name === 'AbortError')
+      ) {
+        return;
+      }
+
       console.error('API Error:', error);
 
-      let errorMessage = `Sorry, there was an error communicating with the AI: ${error?.message || 'Unknown error'}. Please try again.`;
+      let errorMessage = `Sorry, there was an error communicating with the AI: ${
+        error instanceof Error ? error.message : 'Unknown error'
+      }. Please try again.`;
 
-      if (
-        error?.status === 429 ||
-        error?.message?.includes('429') ||
-        error?.message?.includes('quota') ||
-        error?.message?.includes('RESOURCE_EXHAUSTED')
-      ) {
-        errorMessage =
-          'You have exceeded your Gemini API quota or rate limit. Please check your plan and billing details at https://ai.google.dev/gemini-api/docs/rate-limits.';
-      } else if (
-        error?.message?.includes('PERMISSION_DENIED') ||
-        error?.message?.includes('UNAUTHENTICATED') ||
-        error?.message?.includes('insufficient authentication scopes')
-      ) {
-        errorMessage =
-          'The server\'s Google Cloud credentials don\'t have access to Vertex AI. Ensure the deployed service account has the "Vertex AI User" (roles/aiplatform.user) role and that the Vertex AI API is enabled on the project.';
+      if (error instanceof ApiError) {
+        if (error.code === 'RATE_LIMITED' || error.status === 429) {
+          errorMessage =
+            'Rate limit or Gemini API quota exceeded. Please wait a moment and try again, or check your quota and billing settings.';
+        } else if (error.code === 'AUTH_ERROR') {
+          errorMessage =
+            'The server\'s Google Cloud credentials don\'t have access to Vertex AI. Ensure the deployed service account has the "Vertex AI User" (roles/aiplatform.user) role and that the Vertex AI API is enabled on the project.';
+        } else if (error.code === 'UNAUTHENTICATED' || error.status === 401) {
+          errorMessage = 'Your sign-in session expired or is missing. Please sign in again and retry.';
+        } else if (error.code === 'EMPTY_RESPONSE') {
+          errorMessage =
+            'The AI returned an empty response (it may have been filtered). Please rephrase your request and try again.';
+        }
       }
 
       setMessages((prev) => [
@@ -382,21 +546,19 @@ export default function App() {
         },
       ]);
     } finally {
-      setIsLoading(false);
+      if (generationIdRef.current === requestId) {
+        abortControllerRef.current = null;
+        setIsLoading(false);
+        setGenerationProgress(null);
+      }
     }
-  };
-
-  const handleReset = () => {
-    setMessages([]);
-    setCurrentArtifacts(null);
-    setCurrentSkillId(null);
-    historyRef.current = [];
   };
 
   const handleDeleteSkill = async (skillId: string) => {
     try {
       await deleteDoc(doc(db, 'skills', skillId));
       if (currentSkillId === skillId) {
+        cancelActiveGeneration();
         setCurrentSkillId(null);
       }
     } catch (error) {
@@ -404,28 +566,30 @@ export default function App() {
     }
   };
 
-  const handleLoadSkill = (skill: any) => {
+  const handleLoadSkill = (skill: SavedSkillDoc) => {
     try {
+      cancelActiveGeneration();
       const parseField = <T,>(value: unknown, fallback: T): T => {
         if (value === undefined || value === null) return fallback;
         return typeof value === 'string' ? (JSON.parse(value) as T) : (value as T);
       };
       const loadedArtifacts: SkillArtifacts = {
-        skillName: skill.skillName,
+        skillName: typeof skill.skillName === 'string' && skill.skillName ? skill.skillName : 'agent-skill',
         folderStructure: parseField(skill.folderStructure, []),
-        skillMdContent: skill.skillMdContent,
+        skillMdContent: typeof skill.skillMdContent === 'string' ? skill.skillMdContent : '',
         optionalArtifacts: parseField(skill.optionalArtifacts, []),
-        samplePromptText: skill.samplePromptText,
+        samplePromptText: typeof skill.samplePromptText === 'string' ? skill.samplePromptText : '',
         triggerTests: parseField(skill.triggerTests, []),
         evalChecklist: parseField(skill.evalChecklist, []),
-        messageToUser: skill.messageToUser,
+        messageToUser: typeof skill.messageToUser === 'string' ? skill.messageToUser : '',
       };
       setCurrentArtifacts(loadedArtifacts);
       setCurrentSkillId(skill.id);
+      setSaveStatus('saved');
       setMessages([
         {
           role: 'model',
-          text: `Loaded saved skill \`${skill.skillName}\`\n\n---\n\n${skill.messageToUser}`,
+          text: `Loaded saved skill \`${loadedArtifacts.skillName}\`\n\n---\n\n${loadedArtifacts.messageToUser}`,
           artifacts: loadedArtifacts,
         },
       ]);
@@ -454,6 +618,32 @@ export default function App() {
                   <NumberFlow value={savedSkills.length} />
                   <span>saved</span>
                 </button>
+              )}
+              {user && currentArtifacts && (
+                saveStatus === 'saved' || saveStatus === 'saved-partial' ? (
+                  <span className="hidden sm:inline-flex items-center gap-1 text-xs text-emerald-400">
+                    <CheckCircle2 size={13} aria-hidden="true" />
+                    <span>Saved</span>
+                  </span>
+                ) : saveStatus === 'saving' ? (
+                  <span className="hidden sm:inline-flex items-center gap-1 text-xs text-zinc-400">
+                    <span>Saving…</span>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => saveSkillToFirestore(currentArtifacts)}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400',
+                      saveStatus === 'error'
+                        ? 'bg-red-950/70 hover:bg-red-900/70 text-red-200 border border-red-800/70'
+                        : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
+                    )}
+                  >
+                    <Save size={13} aria-hidden="true" />
+                    <span>{saveStatus === 'error' ? 'Retry Save' : 'Save'}</span>
+                  </button>
+                )
               )}
             </div>
 
@@ -536,7 +726,11 @@ export default function App() {
               <ChatPanel
                 messages={messages}
                 isLoading={isLoading}
+                progress={generationProgress}
                 activeSkillName={currentArtifacts?.skillName}
+                isSignedIn={Boolean(user)}
+                isAuthReady={isAuthReady}
+                onRequireSignIn={handleLogin}
                 onSendMessage={handleSendMessage}
                 onReset={handleReset}
               />
