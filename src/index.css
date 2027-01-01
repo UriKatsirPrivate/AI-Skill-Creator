@@ -11,3 +11,72 @@ body {
   color: #fafafa;
   color-scheme: dark;
 }
+
+/* Native modal <dialog> top-layer entry/exit & scroll containment */
+dialog.app-dialog {
+  margin: auto;
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  border: none;
+  max-width: min(42rem, calc(100vw - 2rem));
+  width: 100%;
+  max-height: min(82vh, calc(100dvh - 2rem));
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+  transition-behavior: allow-discrete;
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(6px) scale(0.98);
+  }
+}
+
+dialog.app-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  opacity: 1;
+
+  @starting-style {
+    opacity: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(0) scale(1);
+
+    @starting-style {
+      transform: translateY(6px) scale(0.98);
+    }
+  }
+}
+
+dialog.app-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.app-dialog::backdrop {
+  background-color: rgb(0 0 0 / 0);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  transition-property: background-color, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
+}
+
+dialog.app-dialog[open]::backdrop {
+  background-color: rgb(0 0 0 / 0.65);
+
+  @starting-style {
+    background-color: rgb(0 0 0 / 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.app-dialog,
+  dialog.app-dialog::backdrop {
+    transition-duration: 0.08s;
+  }
+}

@@ -5,39 +5,49 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-npm run dev      # Start Express + Vite dev server (tsx server.ts) on http://localhost:3000
-npm run build    # Production build via Vite (outputs to dist/)
-npm run start    # Run built server in production mode (node --experimental-strip-types server.ts)
-npm run preview  # Preview the Vite production build
-npm run lint     # Type-check only (tsc --noEmit) — there is no separate test suite or linter config
-npm run clean    # Remove dist/
+npm run dev          # Start Express + Vite dev server (tsx server.ts) on http://localhost:3000
+npm run build        # Production build: Vite client bundle + esbuild server bundle (outputs to dist/)
+npm run build:server # Bundle server.ts into dist/server.js via esbuild
+npm run start        # Run built production server (node dist/server.js)
+npm run preview      # Preview the Vite production build
+npm run lint         # Type-check with TypeScript (tsc --noEmit)
+npm test             # Run unit tests via Node's built-in test runner (tsx --test tests/*.test.ts)
+npm run clean        # Remove dist/
 ```
-
-There is no test framework configured in this repo. `npm run lint` (a `tsc --noEmit` type check) is the only automated correctness check.
 
 ## Architecture
 
-This is a single-page React app ("AI Skill Creator") that uses the Gemini API to turn a natural-language use case into a complete [Agent Skill](https://www.anthropic.com/engineering/building-effective-agents) bundle (a `SKILL.md` file plus optional supporting scripts/references/assets), with Firebase for auth and persistence.
+This is a single-page React 19 app ("AI Skill Creator") that turns a natural-language use case into a complete, portable [Agent Skill](https://agentskills.io) bundle (`<skillName>/SKILL.md` plus optional `scripts/`, `references/`, and `assets/`), along with trigger tests and a compliance evaluation checklist, backed by Vertex AI and Firebase.
 
-**Runtime split (`server.ts`):** A single Express server does double duty:
-- `/api/config` returns the Gemini API key from `process.env.API_KEY` / `GEMINI_API_KEY` (used as a fallback when the client-side env var isn't injected, e.g. when not running inside AI Studio).
-- In development, it mounts Vite as middleware (`middlewareMode: true`) so there's one process for both API and frontend.
-- In production it serves the static `dist/` build and falls back to `index.html` for client-side routing.
+**Server & runtime split (`server.ts`, `server/gemini.ts`):**
+- `server.ts` validates requests with Zod (`model` allowlisted to `ALLOWED_MODELS = ["gemini-helium"]`, `message`, `history`) and exposes `POST /api/generate`.
+- `server/gemini.ts` calls Gemini via `@google/genai` configured for Vertex AI (`vertexai: true`) using Application Default Credentials (`GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` defaulting to `"global"`). No Gemini API key is used or exposed to the client.
+- Every model turn uses a strict JSON `responseSchema` returning `skillName`, `folderStructure`, `skillMdContent`, `optionalArtifacts`, `samplePromptText`, `triggerTests`, `evalChecklist`, and `messageToUser`.
+- In development (`NODE_ENV !== "production"`), Express mounts Vite in `middlewareMode: true`. In production, `npm run build` bundles the client with Vite and `server.ts` with `esbuild` into `dist/server.js`, serving static files from `dist/`.
 
-**Gemini integration (`src/services/geminiService.ts`):** `createSkillChat()` builds a `@google/genai` chat session with a system instruction that encodes the Agent Skill authoring rules (kebab-case folder/name, mandatory YAML frontmatter with `name`/`description`, progressive disclosure in the body, no XML tags in the description, etc.) and a strict JSON `responseSchema`. Every model turn returns structured JSON — `skillName`, `folderStructure`, `skillMdContent`, `optionalArtifacts`, `samplePromptText`, `messageToUser` — never free text. The API key is resolved lazily on each chat creation (env var first, `/api/config` as fallback) so key changes take effect without a reload. One model is selectable from the UI (`gemini-helium`, also the only entry in `ALLOWED_MODELS` in `server.ts`); switching models or logging out resets the chat session ref in `App.tsx`. The generated Python test script in `ArtifactsPanel.tsx` uses the same model.
+**Thin client (`src/services/geminiService.ts`, `src/App.tsx`):**
+- `src/services/geminiService.ts` only posts to `/api/generate` — no Gemini SDK or credentials live on the client.
+- `src/App.tsx` owns conversation state, `currentArtifacts`, Firebase Auth/Firestore sync, and chat `historyRef` (reset on model change, logout, or reset).
 
-**Client state (`src/App.tsx`):** All application state lives in this one top-level component — chat messages, the current `SkillArtifacts`, Firebase auth/user state, the list of saved skills, and the active Gemini chat instance (kept in a `ref` so it survives re-renders but is intentionally nulled out to force recreation on model change, logout, or reset). It also owns the AI-Studio-specific API key selection flow (`window.aistudio.hasSelectedApiKey` / `openSelectKey`), which is only present when running inside the AI Studio iframe — outside that environment `hasKey` is assumed true and the server-side `/api/config` fallback takes over.
+**Validation (`src/lib/validator.ts`, `tests/validator.test.ts`):**
+- After each generation, `validateSkillMd(skillMdContent, skillName, optionalArtifacts)` re-parses the YAML frontmatter and checks portable `agentskills.io` rules, description quality, body length/token budgets, link integrity to `optionalArtifacts`, reference TOCs, and security hygiene (unscoped `Bash`, hardcoded secrets, runtime-specific syntax).
+- Warnings are attached to the chat message in `ChatPanel` so the user can refine conversationally.
 
-**Validation (`src/lib/validator.ts`):** After each generation, `validateSkillMd()` re-parses the YAML frontmatter the model produced and checks it against the same rules given to the model (name matches folder name and is kebab-case, description present/short enough/no angle brackets). Warnings are attached to the chat message and surfaced in `ChatPanel`, not treated as hard failures — the user is expected to ask the model to fix them conversationally.
+**Export & Evals (`src/lib/exportUtils.ts`, `src/components/ArtifactsPanel.tsx`):**
+- `ArtifactsPanel` displays Structure (plus copyable install commands and scope precedence), `SKILL.md` (with line/token stats), Optional Artifacts, Evals (trigger test table + compliance checklist), and Python Test.
+- `Download Skill ZIP` exports a clean portable bundle containing ONLY `<skillName>/SKILL.md` and `<skillName>/{scripts,references,assets}/...` (sanitized against zip-slip) so it can be uploaded directly to Claude App or unzipped into `.claude/skills/` or `.gemini/skills/`.
+- `test_<skill>.py` is downloaded separately from the Python Test tab and runs both Layer 1 trigger tests and a with-vs-without compliance comparison (with optional `--judge` grading).
 
-**Persistence (`src/firebase.ts`, `firestore.rules`):** Firebase config is loaded from `firebase-applet-config.json` (checked into the repo — this is an AI-Studio-generated applet config, not a secret `.env` file). Skills are stored in a flat `skills` Firestore collection keyed by `uid`; `folderStructure` and `optionalArtifacts` are stored as JSON strings (see the schema comment at the top of `firestore.rules`). Security rules enforce per-user ownership, field allowlisting, size caps per field, and immutability of `uid`/`createdAt` — when adding new fields to `SkillArtifacts`, update `isValidSkill()` in `firestore.rules` (and `firebase-blueprint.json`'s entity schema) to match, or writes will be rejected.
+**Persistence (`src/firebase.ts`, `firestore.rules`, `firebase-blueprint.json`):**
+- Firebase config is loaded from `firebase-applet-config.json` (checked in).
+- Skills are stored in the `skills` Firestore collection keyed by `uid`. Structured arrays (`folderStructure`, `optionalArtifacts`, `triggerTests`, `evalChecklist`) are stored as JSON strings.
+- `firestore.rules` enforces per-user ownership, field allowlisting (`hasOnlyAllowedFields`), size caps, and immutability of `uid`/`createdAt`. When adding fields to `SkillArtifacts`, update `isValidSkill()` in `firestore.rules` and `firebase-blueprint.json` in lockstep (keeping new fields optional for backward compatibility with existing saved skills).
 
-**Rendering (`src/components/ArtifactsPanel.tsx`):** Takes the flat `folderStructure` array from the model and builds a nested tree (`buildTree`) for display, and independently assembles a downloadable ZIP (via `jszip`) containing `skill.md`, all `optionalArtifacts`, and a generated Python test script that exercises the skill against `google-genai`.
+## Key constraints baked into the Gemini system prompt (`server/gemini.ts`)
 
-## Key constraints baked into the Gemini system prompt
-
-When touching `geminiService.ts`, preserve these Agent Skill authoring rules the model is instructed to follow (also re-checked client-side by the validator):
-- Skill folder name and frontmatter `name` must be kebab-case and identical.
-- The main file must be named exactly `SKILL.md`.
-- Frontmatter `description` must be under 1024 characters, contain no `<`/`>`, and state both *what* the skill does and *when* to trigger it.
-- `SKILL.md` body should use progressive disclosure — keep it focused, push deep detail into `references/`.
+Preserve these portable Agent Skill authoring rules (also enforced by `src/lib/validator.ts`):
+- Skill folder name and frontmatter `name` must be identical kebab-case and ≤ 64 characters; avoid built-in collisions like `code-review`.
+- Main file must be exact uppercase `<skillName>/SKILL.md`.
+- Frontmatter must use only the 6 portable `agentskills.io` fields (`name`, `description`, `license`, `compatibility`, `metadata`, `allowed-tools`) and quote YAML values containing colons.
+- `description` must be under 1024 characters, free of `<`/`>`, written in third person, and state what the skill does, when to trigger it, casual user phrases, and negative boundaries.
+- `SKILL.md` body should stay under 500 lines / ~5,000 tokens, link every `scripts/`/`references/`/`assets/` file directly from `SKILL.md`, include explicit stop conditions and verification steps, and avoid unscoped `Bash` or secrets.

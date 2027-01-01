@@ -10,10 +10,12 @@
     "start": "node dist/server.js",
     "preview": "vite preview",
     "clean": "rm -rf dist",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "@google/genai": "^1.29.0",
+    "@number-flow/react": "^0.6.2",
     "@tailwindcss/vite": "^4.1.14",
     "@types/js-yaml": "^4.0.9",
     "@vitejs/plugin-react": "^5.0.4",

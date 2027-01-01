@@ -4,15 +4,104 @@
  */
 
 import React, { useState, useRef, useEffect } from 'react';
+import { AnimatePresence, LazyMotion, MotionConfig, domMax, m } from 'motion/react';
+import NumberFlow from '@number-flow/react';
 import { ChatPanel } from './components/ChatPanel';
 import { ArtifactsPanel } from './components/ArtifactsPanel';
 import { ChatMessage, SkillArtifacts } from './types';
 import { generateSkillResponse } from './services/geminiService';
 import { validateSkillMd } from './lib/validator';
-import { LogIn, LogOut, X, Bookmark, Trash2, AlertTriangle, ExternalLink, Copy, Check } from 'lucide-react';
+import {
+  LogIn,
+  LogOut,
+  X,
+  Bookmark,
+  Trash2,
+  AlertTriangle,
+  ExternalLink,
+  Copy,
+  Check,
+  MessageSquare,
+  Layers,
+  Bot,
+} from 'lucide-react';
 import { auth, db, googleProvider } from './firebase';
 import { signInWithPopup, signOut, onAuthStateChanged, User } from 'firebase/auth';
-import { collection, addDoc, serverTimestamp, query, where, onSnapshot, orderBy, deleteDoc, doc, updateDoc } from 'firebase/firestore';
+import {
+  collection,
+  addDoc,
+  serverTimestamp,
+  query,
+  where,
+  onSnapshot,
+  orderBy,
+  deleteDoc,
+  doc,
+  updateDoc,
+} from 'firebase/firestore';
+import { cn } from './lib/utils';
+
+const DEFAULT_CHAT_WIDTH = 420;
+const MIN_CHAT_WIDTH = 300;
+
+function getMaxChatWidth(): number {
+  if (typeof window === 'undefined') return 760;
+  return Math.max(MIN_CHAT_WIDTH + 80, Math.min(820, Math.floor(window.innerWidth * 0.65)));
+}
+
+function formatUserLabel(user: User): string {
+  if (user.displayName) return user.displayName;
+  if (!user.email) return 'Signed in';
+  const [local, domain] = user.email.split('@');
+  if (!domain) return 'Signed in';
+  const maskedLocal = local.length <= 2 ? `${local[0] ?? '*'}*` : `${local[0]}***${local.slice(-1)}`;
+  return `${maskedLocal}@${domain}`;
+}
+
+function useNativeDialog(
+  ref: React.RefObject<HTMLDialogElement | null>,
+  isOpen: boolean,
+  onClose: () => void
+) {
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    if (isOpen && !dialog.open) {
+      dialog.showModal();
+    } else if (!isOpen && dialog.open) {
+      dialog.close();
+    }
+  }, [ref, isOpen]);
+
+  // Fallback light-dismiss for browsers without <dialog closedby="any"> (e.g., Safari)
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+
+    const isOutside = (e: PointerEvent) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+
+    let pressedOutside = false;
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutside = isOutside(e);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (pressedOutside && isOutside(e) && dialog.open) {
+        dialog.close();
+      }
+      pressedOutside = false;
+    };
+
+    dialog.addEventListener('pointerdown', onPointerDown);
+    dialog.addEventListener('pointerup', onPointerUp);
+    return () => {
+      dialog.removeEventListener('pointerdown', onPointerDown);
+      dialog.removeEventListener('pointerup', onPointerUp);
+    };
+  }, [ref, onClose]);
+}
 
 export default function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -23,17 +112,85 @@ export default function App() {
   const [savedSkills, setSavedSkills] = useState<any[]>([]);
   const [showSavedSkills, setShowSavedSkills] = useState(false);
   const [currentSkillId, setCurrentSkillId] = useState<string | null>(null);
-  const [selectedModel, setSelectedModel] = useState("gemini-helium");
+  const selectedModel = 'gemini-helium';
   const [authError, setAuthError] = useState<{ code: string; message: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  
-  // Keep chat history in a ref so it persists across renders
-  const historyRef = useRef<{ role: string; parts: { text: string }[] }[]>([]);
+  const [mobilePane, setMobilePane] = useState<'chat' | 'artifacts'>('chat');
+  const [chatWidth, setChatWidth] = useState<number>(DEFAULT_CHAT_WIDTH);
+  const [isResizing, setIsResizing] = useState(false);
 
-  const handleCopy = (text: string, keyName: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedKey(keyName);
-    setTimeout(() => setCopiedKey(null), 2000);
+  const historyRef = useRef<{ role: string; parts: { text: string }[] }[]>([]);
+  const savedDialogRef = useRef<HTMLDialogElement>(null);
+  const authDialogRef = useRef<HTMLDialogElement>(null);
+  const resizeDragRef = useRef<{ startX: number; startWidth: number } | null>(null);
+
+  useEffect(() => {
+    const handleWindowResize = () => {
+      const maxW = getMaxChatWidth();
+      setChatWidth((prev) => Math.min(Math.max(prev, MIN_CHAT_WIDTH), maxW));
+    };
+    window.addEventListener('resize', handleWindowResize);
+    return () => window.removeEventListener('resize', handleWindowResize);
+  }, []);
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    resizeDragRef.current = { startX: e.clientX, startWidth: chatWidth };
+    setIsResizing(true);
+  };
+
+  const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!resizeDragRef.current) return;
+    const delta = e.clientX - resizeDragRef.current.startX;
+    const maxW = getMaxChatWidth();
+    const next = Math.min(Math.max(resizeDragRef.current.startWidth + delta, MIN_CHAT_WIDTH), maxW);
+    setChatWidth(next);
+  };
+
+  const handleResizePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!resizeDragRef.current) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    resizeDragRef.current = null;
+    setIsResizing(false);
+  };
+
+  const handleResizeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 64 : 24;
+    const maxW = getMaxChatWidth();
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setChatWidth((prev) => Math.max(MIN_CHAT_WIDTH, prev - step));
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      setChatWidth((prev) => Math.min(maxW, prev + step));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setChatWidth(MIN_CHAT_WIDTH);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      setChatWidth(maxW);
+    } else if (e.key === 'Enter' || e.key === '0') {
+      e.preventDefault();
+      setChatWidth(DEFAULT_CHAT_WIDTH);
+    }
+  };
+
+  useNativeDialog(savedDialogRef, showSavedSkills, () => setShowSavedSkills(false));
+  useNativeDialog(authDialogRef, Boolean(authError), () => setAuthError(null));
+
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://skill.genaitools.cloud';
+  const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'skill.genaitools.cloud';
+
+  const handleCopy = async (text: string, keyName: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(keyName);
+      setTimeout(() => setCopiedKey((prev) => (prev === keyName ? null : prev)), 2000);
+    } catch (err) {
+      console.error('Clipboard copy failed:', err);
+    }
   };
 
   useEffect(() => {
@@ -51,16 +208,20 @@ export default function App() {
         where('uid', '==', user.uid),
         orderBy('createdAt', 'desc')
       );
-      
-      const unsubscribe = onSnapshot(q, (snapshot) => {
-        const skills = snapshot.docs.map(doc => ({
-          id: doc.id,
-          ...doc.data()
-        }));
-        setSavedSkills(skills);
-      }, (error) => {
-        console.error("Firestore Error: ", error);
-      });
+
+      const unsubscribe = onSnapshot(
+        q,
+        (snapshot) => {
+          const skills = snapshot.docs.map((d) => ({
+            id: d.id,
+            ...d.data(),
+          }));
+          setSavedSkills(skills);
+        },
+        (error) => {
+          console.error('Firestore Error: ', error);
+        }
+      );
 
       return () => unsubscribe();
     } else {
@@ -73,10 +234,10 @@ export default function App() {
       setAuthError(null);
       await signInWithPopup(auth, googleProvider);
     } catch (error: any) {
-      console.error("Login error confirmed:", error);
+      console.error('Login error confirmed:', error);
       setAuthError({
         code: error.code || 'unknown',
-        message: error.message || 'An unknown authentication error occurred.'
+        message: error.message || 'An unknown authentication error occurred.',
       });
     }
   };
@@ -89,7 +250,7 @@ export default function App() {
       setCurrentSkillId(null);
       historyRef.current = [];
     } catch (error) {
-      console.error("Logout error:", error);
+      console.error('Logout error:', error);
     }
   };
 
@@ -102,6 +263,8 @@ export default function App() {
         skillMdContent: newArtifacts.skillMdContent,
         optionalArtifacts: JSON.stringify(newArtifacts.optionalArtifacts),
         samplePromptText: newArtifacts.samplePromptText,
+        triggerTests: JSON.stringify(newArtifacts.triggerTests),
+        evalChecklist: JSON.stringify(newArtifacts.evalChecklist),
         messageToUser: newArtifacts.messageToUser,
       };
 
@@ -111,24 +274,27 @@ export default function App() {
         const docRef = await addDoc(collection(db, 'skills'), {
           ...skillData,
           uid: user.uid,
-          createdAt: serverTimestamp()
+          createdAt: serverTimestamp(),
         });
         setCurrentSkillId(docRef.id);
       }
     } catch (error) {
-      console.error("Error saving skill to Firestore:", error);
+      console.error('Error saving skill to Firestore:', error);
     }
   };
 
   const handleSendMessage = async (text: string) => {
     if (historyRef.current.length === 0 && currentArtifacts) {
       historyRef.current = [
-        { role: 'user', parts: [{ text: `Load the skill "${currentArtifacts.skillName}" and use it as context for further modifications.` }] },
-        { role: 'model', parts: [{ text: JSON.stringify(currentArtifacts) }] }
+        {
+          role: 'user',
+          parts: [{ text: `Load the skill "${currentArtifacts.skillName}" and use it as context for further modifications.` }],
+        },
+        { role: 'model', parts: [{ text: JSON.stringify(currentArtifacts) }] },
       ];
     }
 
-    setMessages(prev => [...prev, { role: 'user', text }]);
+    setMessages((prev) => [...prev, { role: 'user', text }]);
     setIsLoading(true);
 
     try {
@@ -137,54 +303,84 @@ export default function App() {
       if (jsonText) {
         try {
           const parsed = JSON.parse(jsonText);
-          
+
           const artifacts: SkillArtifacts = {
             skillName: parsed.skillName,
             folderStructure: parsed.folderStructure,
             skillMdContent: parsed.skillMdContent,
             optionalArtifacts: parsed.optionalArtifacts || [],
-            samplePromptText: parsed.samplePromptText || "Please process the following data...",
-            messageToUser: parsed.messageToUser
+            samplePromptText: parsed.samplePromptText || 'Please process the following data...',
+            triggerTests: Array.isArray(parsed.triggerTests) ? parsed.triggerTests : [],
+            evalChecklist: Array.isArray(parsed.evalChecklist) ? parsed.evalChecklist : [],
+            messageToUser: parsed.messageToUser,
           };
 
-          const warnings = validateSkillMd(artifacts.skillMdContent, artifacts.skillName);
+          const warnings = validateSkillMd(
+            artifacts.skillMdContent,
+            artifacts.skillName,
+            artifacts.optionalArtifacts
+          );
 
           setCurrentArtifacts(artifacts);
-          historyRef.current = [...historyRef.current, { role: 'user', parts: [{ text }] }, { role: 'model', parts: [{ text: jsonText }] }];
+          historyRef.current = [
+            ...historyRef.current,
+            { role: 'user', parts: [{ text }] },
+            { role: 'model', parts: [{ text: jsonText }] },
+          ];
 
           if (user) {
             await saveSkillToFirestore(artifacts);
           }
 
-          setMessages(prev => [...prev, { 
-            role: 'model', 
-            text: artifacts.messageToUser,
-            artifacts,
-            validationWarnings: warnings.length > 0 ? warnings : undefined
-          }]);
+          setMessages((prev) => [
+            ...prev,
+            {
+              role: 'model',
+              text: artifacts.messageToUser,
+              artifacts,
+              validationWarnings: warnings.length > 0 ? warnings : undefined,
+            },
+          ]);
         } catch (parseError) {
-          console.error("Failed to parse JSON response:", parseError, jsonText);
-          setMessages(prev => [...prev, { 
-            role: 'model', 
-            text: "I encountered an error generating the structured artifacts. Please try again or rephrase your request." 
-          }]);
+          console.error('Failed to parse JSON response:', parseError);
+          setMessages((prev) => [
+            ...prev,
+            {
+              role: 'model',
+              text: 'I encountered an error generating the structured artifacts. Please try again or rephrase your request.',
+            },
+          ]);
         }
       }
     } catch (error: any) {
-      console.error("API Error:", error);
-      
+      console.error('API Error:', error);
+
       let errorMessage = `Sorry, there was an error communicating with the AI: ${error?.message || 'Unknown error'}. Please try again.`;
-      
-      if (error?.status === 429 || error?.message?.includes("429") || error?.message?.includes("quota") || error?.message?.includes("RESOURCE_EXHAUSTED")) {
-        errorMessage = "You have exceeded your Gemini API quota or rate limit. Please check your plan and billing details at https://ai.google.dev/gemini-api/docs/rate-limits.";
-      } else if (error?.message?.includes("PERMISSION_DENIED") || error?.message?.includes("UNAUTHENTICATED") || error?.message?.includes("insufficient authentication scopes")) {
-        errorMessage = "The server's Google Cloud credentials don't have access to Vertex AI. Ensure the deployed service account has the \"Vertex AI User\" (roles/aiplatform.user) role and that the Vertex AI API is enabled on the project.";
+
+      if (
+        error?.status === 429 ||
+        error?.message?.includes('429') ||
+        error?.message?.includes('quota') ||
+        error?.message?.includes('RESOURCE_EXHAUSTED')
+      ) {
+        errorMessage =
+          'You have exceeded your Gemini API quota or rate limit. Please check your plan and billing details at https://ai.google.dev/gemini-api/docs/rate-limits.';
+      } else if (
+        error?.message?.includes('PERMISSION_DENIED') ||
+        error?.message?.includes('UNAUTHENTICATED') ||
+        error?.message?.includes('insufficient authentication scopes')
+      ) {
+        errorMessage =
+          'The server\'s Google Cloud credentials don\'t have access to Vertex AI. Ensure the deployed service account has the "Vertex AI User" (roles/aiplatform.user) role and that the Vertex AI API is enabled on the project.';
       }
 
-      setMessages(prev => [...prev, { 
-        role: 'model', 
-        text: errorMessage 
-      }]);
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: 'model',
+          text: errorMessage,
+        },
+      ]);
     } finally {
       setIsLoading(false);
     }
@@ -204,283 +400,387 @@ export default function App() {
         setCurrentSkillId(null);
       }
     } catch (error) {
-      console.error("Error deleting skill:", error);
+      console.error('Error deleting skill:', error);
     }
   };
 
   const handleLoadSkill = (skill: any) => {
     try {
-      const parseField = (value: unknown) => typeof value === 'string' ? JSON.parse(value) : value;
+      const parseField = <T,>(value: unknown, fallback: T): T => {
+        if (value === undefined || value === null) return fallback;
+        return typeof value === 'string' ? (JSON.parse(value) as T) : (value as T);
+      };
       const loadedArtifacts: SkillArtifacts = {
         skillName: skill.skillName,
-        folderStructure: parseField(skill.folderStructure),
+        folderStructure: parseField(skill.folderStructure, []),
         skillMdContent: skill.skillMdContent,
-        optionalArtifacts: parseField(skill.optionalArtifacts),
+        optionalArtifacts: parseField(skill.optionalArtifacts, []),
         samplePromptText: skill.samplePromptText,
-        messageToUser: skill.messageToUser
+        triggerTests: parseField(skill.triggerTests, []),
+        evalChecklist: parseField(skill.evalChecklist, []),
+        messageToUser: skill.messageToUser,
       };
       setCurrentArtifacts(loadedArtifacts);
       setCurrentSkillId(skill.id);
-      setMessages([{
-        role: 'model',
-        text: `Loaded saved skill: **${skill.skillName}**\n\n${skill.messageToUser}`,
-        artifacts: loadedArtifacts
-      }]);
+      setMessages([
+        {
+          role: 'model',
+          text: `Loaded saved skill \`${skill.skillName}\`\n\n---\n\n${skill.messageToUser}`,
+          artifacts: loadedArtifacts,
+        },
+      ]);
       historyRef.current = [];
       setShowSavedSkills(false);
     } catch (error) {
-      console.error("Error loading skill:", error);
+      console.error('Error loading skill:', error);
     }
   };
 
   return (
-    <div className="flex flex-col h-screen w-full bg-zinc-950 text-zinc-100 overflow-hidden font-sans">
-      <header className="flex items-center justify-between px-6 py-3 bg-zinc-900 border-b border-zinc-800 shrink-0">
-        <div className="flex items-center gap-2">
-          <h1 className="text-lg font-semibold">AI Skill Creator</h1>
-          {user && (
-            <button 
-              onClick={() => setShowSavedSkills(true)}
-              className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-md transition-colors ml-2"
-            >
-              <Bookmark size={14} />
-              {savedSkills.length} saved
-            </button>
-          )}
-        </div>
-        <div className="flex items-center gap-4">
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-zinc-500 uppercase font-semibold tracking-wider">Model:</span>
-            <select 
-              value={selectedModel}
-              onChange={(e) => {
-                setSelectedModel(e.target.value);
-                historyRef.current = []; // Reset chat session when model changes
-              }}
-              className="bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs rounded-md px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-blue-500 transition-all"
-            >
-              <option value="gemini-helium">Gemini Helium</option>
-            </select>
-          </div>
-          {user ? (
-            <div className="flex items-center gap-3">
-              <span className="text-sm text-zinc-400">{user.email}</span>
-              <button 
-                onClick={handleLogout}
-                className="flex items-center gap-2 px-3 py-1.5 text-sm font-medium text-zinc-300 hover:text-white hover:bg-zinc-800 rounded-md transition-colors"
-              >
-                <LogOut size={16} />
-                Sign Out
-              </button>
-            </div>
-          ) : (
-            <button 
-              onClick={handleLogin}
-              className="flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-md transition-colors"
-            >
-              <LogIn size={16} />
-              Sign In with Google
-            </button>
-          )}
-        </div>
-      </header>
-      <div className="flex flex-1 overflow-hidden">
-        <ChatPanel 
-          messages={messages} 
-          isLoading={isLoading} 
-          onSendMessage={handleSendMessage} 
-          onReset={handleReset}
-        />
-        <ArtifactsPanel artifacts={currentArtifacts} />
-      </div>
-
-      {showSavedSkills && (
-        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-xl w-full max-w-2xl max-h-[80vh] flex flex-col shadow-2xl">
-            <div className="flex items-center justify-between p-4 border-b border-zinc-800">
-              <h2 className="text-lg font-semibold flex items-center gap-2">
-                <Bookmark size={18} className="text-blue-400" />
-                Saved Skills
-              </h2>
-              <button onClick={() => setShowSavedSkills(false)} className="text-zinc-400 hover:text-white transition-colors p-1">
-                <X size={20} />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-4 space-y-3">
-              {savedSkills.length === 0 ? (
-                <p className="text-zinc-500 text-center py-8">No saved skills found.</p>
-              ) : (
-                savedSkills.map(skill => (
-                  <div key={skill.id} className="flex items-center justify-between p-4 bg-zinc-950/50 border border-zinc-800/80 rounded-lg hover:border-zinc-700 transition-colors">
-                    <div>
-                      <h3 className="font-medium text-zinc-200">{skill.skillName}</h3>
-                      <p className="text-xs text-zinc-500 mt-1">
-                        {skill.createdAt?.toDate ? new Date(skill.createdAt.toDate()).toLocaleString() : 'Recently saved'}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        onClick={() => handleLoadSkill(skill)}
-                        className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-md transition-colors"
-                      >
-                        Load Skill
-                      </button>
-                      <button
-                        onClick={() => handleDeleteSkill(skill.id)}
-                        className="p-2 text-zinc-500 hover:text-red-400 hover:bg-red-400/10 rounded-md transition-colors"
-                        title="Delete Skill"
-                      >
-                        <Trash2 size={18} />
-                      </button>
-                    </div>
-                  </div>
-                ))
+    <MotionConfig reducedMotion="user" transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}>
+      <LazyMotion features={domMax} strict>
+        <div className="flex flex-col h-screen w-full bg-zinc-950 text-zinc-100 overflow-hidden font-sans">
+          <header className="flex items-center justify-between gap-3 px-4 sm:px-6 py-3 bg-zinc-900 border-b border-zinc-800 shrink-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Bot size={20} aria-hidden="true" className="text-blue-400 shrink-0" />
+              <h1 className="text-base sm:text-lg font-semibold tracking-tight truncate">AI Skill Creator</h1>
+              {user && (
+                <button
+                  type="button"
+                  onClick={() => setShowSavedSkills(true)}
+                  className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-md transition-colors ml-1 tabular-nums focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400"
+                >
+                  <Bookmark size={14} aria-hidden="true" className="text-blue-400" />
+                  <NumberFlow value={savedSkills.length} />
+                  <span>saved</span>
+                </button>
               )}
             </div>
-          </div>
-        </div>
-      )}
 
-      {authError && (
-        <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4 overflow-y-auto">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-xl w-full max-w-2xl flex flex-col shadow-2xl my-8">
-            <div className="flex items-center justify-between p-4 border-b border-zinc-800 bg-red-950/20">
-              <div className="flex items-center gap-2.5 text-red-400">
-                <AlertTriangle size={20} />
-                <h2 className="text-lg font-semibold">Firebase Authentication Help</h2>
+            <div className="flex items-center gap-3 shrink-0">
+              <div className="hidden sm:flex items-center gap-2">
+                <span className="text-xs text-zinc-400 uppercase font-semibold tracking-wider">
+                  Model
+                </span>
+                <span className="bg-zinc-800/80 border border-zinc-700/80 text-zinc-200 text-xs font-medium rounded-md px-2.5 py-1.5">
+                  Gemini Helium
+                </span>
               </div>
-              <button 
-                onClick={() => setAuthError(null)} 
-                className="text-zinc-400 hover:text-white transition-colors p-1 rounded-md hover:bg-zinc-800"
-              >
-                <X size={20} />
-              </button>
+              {user ? (
+                <div className="flex items-center gap-2 sm:gap-3">
+                  <span className="hidden md:inline text-sm text-zinc-400">{formatUserLabel(user)}</span>
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="flex items-center gap-2 px-3 py-1.5 text-sm font-medium text-zinc-300 hover:text-white hover:bg-zinc-800 rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400"
+                  >
+                    <LogOut size={16} aria-hidden="true" />
+                    <span className="hidden sm:inline">Sign Out</span>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleLogin}
+                  className="flex items-center gap-2 px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400"
+                >
+                  <LogIn size={16} aria-hidden="true" />
+                  <span>Sign In</span>
+                </button>
+              )}
             </div>
-            
-            <div className="p-6 space-y-6 overflow-y-auto max-h-[75vh]">
-              <div>
-                <p className="text-sm text-zinc-300">
-                  Firebase returned an error during the Google Sign-In flow. Under the Spark/Enterprise plans, referrers and OAuth domains must be explicitly authorized. Here is how to resolve this:
-                </p>
-                <div className="mt-3 p-3 bg-zinc-950 rounded-lg border border-zinc-800 text-xs font-mono text-zinc-400 break-all">
-                  <span className="text-red-400 font-semibold uppercase">Error Details:</span> {authError.message}
-                </div>
-              </div>
+          </header>
 
-              {/* Step 1: GCP API Key Referrer Restrictions */}
-              <div className="space-y-3">
-                <div className="flex items-center gap-2">
-                  <span className="flex items-center justify-center w-6 h-6 rounded-full bg-blue-600/20 text-blue-400 text-xs font-bold">1</span>
-                  <h3 className="text-sm font-semibold text-zinc-200">Verify Website Referrer Restrictions in GCP</h3>
+          {/* Mobile pane switcher (visible below md breakpoint) */}
+          <nav
+            aria-label="Workspace view"
+            className="flex md:hidden border-b border-zinc-800 bg-zinc-900/70 p-1.5 gap-1 shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => setMobilePane('chat')}
+              aria-current={mobilePane === 'chat' ? 'page' : undefined}
+              className={cn(
+                'flex-1 flex items-center justify-center gap-2 py-2 rounded-md text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-blue-400',
+                mobilePane === 'chat' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+              )}
+            >
+              <MessageSquare size={14} aria-hidden="true" />
+              <span>Chat</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobilePane('artifacts')}
+              aria-current={mobilePane === 'artifacts' ? 'page' : undefined}
+              className={cn(
+                'flex-1 flex items-center justify-center gap-2 py-2 rounded-md text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-blue-400',
+                mobilePane === 'artifacts' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
+              )}
+            >
+              <Layers size={14} aria-hidden="true" />
+              <span>Artifacts</span>
+              {currentArtifacts && (
+                <span className="w-1.5 h-1.5 rounded-full bg-blue-400" aria-hidden="true" />
+              )}
+            </button>
+          </nav>
+
+          <div className={cn('flex flex-1 overflow-hidden', isResizing && 'select-none cursor-col-resize')}>
+            <div
+              style={{ '--chat-width': `${chatWidth}px` } as React.CSSProperties}
+              className={cn(
+                'h-full w-full md:w-[var(--chat-width)] md:shrink-0 md:flex',
+                mobilePane === 'chat' ? 'flex' : 'hidden'
+              )}
+            >
+              <ChatPanel
+                messages={messages}
+                isLoading={isLoading}
+                activeSkillName={currentArtifacts?.skillName}
+                onSendMessage={handleSendMessage}
+                onReset={handleReset}
+              />
+            </div>
+
+            {/* Desktop drag-to-resize separator */}
+            <div
+              role="separator"
+              tabIndex={0}
+              aria-orientation="vertical"
+              aria-label="Resize chat panel"
+              aria-valuemin={MIN_CHAT_WIDTH}
+              aria-valuemax={getMaxChatWidth()}
+              aria-valuenow={chatWidth}
+              title="Drag to resize chat pane (double-click to reset)"
+              onPointerDown={handleResizePointerDown}
+              onPointerMove={handleResizePointerMove}
+              onPointerUp={handleResizePointerEnd}
+              onPointerCancel={handleResizePointerEnd}
+              onDoubleClick={() => setChatWidth(DEFAULT_CHAT_WIDTH)}
+              onKeyDown={handleResizeKeyDown}
+              className={cn(
+                'hidden md:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-zinc-950 hover:bg-blue-500/20 transition-colors select-none touch-none group focus-visible:outline-2 focus-visible:outline-blue-400',
+                isResizing && 'bg-blue-500/25'
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'w-px h-full bg-zinc-800 group-hover:bg-blue-400 transition-colors',
+                  isResizing && 'w-0.5 bg-blue-400'
+                )}
+              />
+            </div>
+
+            <div className={cn('h-full flex-1 min-w-0 md:flex', mobilePane === 'artifacts' ? 'flex' : 'hidden')}>
+              <ArtifactsPanel artifacts={currentArtifacts} model={selectedModel} />
+            </div>
+          </div>
+
+          {/* Native modal <dialog>: Saved Skills */}
+          <dialog
+            ref={savedDialogRef}
+            aria-labelledby="saved-skills-title"
+            onClose={() => setShowSavedSkills(false)}
+            className="app-dialog"
+            {...({ closedby: 'any' } as Record<string, string>)}
+          >
+            <div className="bg-zinc-900 border border-zinc-800 rounded-xl w-full max-h-[80vh] flex flex-col shadow-2xl overflow-hidden">
+              <div className="flex items-center justify-between p-4 border-b border-zinc-800 shrink-0">
+                <h1 id="saved-skills-title" className="text-base font-semibold flex items-center gap-2 text-zinc-100">
+                  <Bookmark size={18} aria-hidden="true" className="text-blue-400" />
+                  Saved Skills
+                </h1>
+                <button
+                  type="button"
+                  onClick={() => savedDialogRef.current?.close()}
+                  aria-label="Close saved skills dialog"
+                  className="text-zinc-400 hover:text-white hover:bg-zinc-800 transition-colors p-1.5 rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400"
+                >
+                  <X size={18} aria-hidden="true" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto p-4">
+                {savedSkills.length === 0 ? (
+                  <p className="text-zinc-500 text-sm text-center py-8">No saved skills found.</p>
+                ) : (
+                  <ul className="space-y-2.5">
+                    <AnimatePresence initial={false}>
+                      {savedSkills.map((skill) => (
+                        <m.li
+                          key={skill.id}
+                          layout
+                          initial={{ opacity: 0, y: 4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, scale: 0.98 }}
+                          transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                          className="flex items-center justify-between gap-3 p-3.5 bg-zinc-950/60 border border-zinc-800/80 rounded-lg hover:border-zinc-700 transition-colors"
+                        >
+                          <div className="min-w-0">
+                            <h2 className="font-medium text-sm text-zinc-100 font-mono truncate">{skill.skillName}</h2>
+                            <p className="text-xs text-zinc-500 mt-0.5 tabular-nums">
+                              {skill.createdAt?.toDate
+                                ? new Date(skill.createdAt.toDate()).toLocaleString()
+                                : 'Recently saved'}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleLoadSkill(skill)}
+                              className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400"
+                            >
+                              Load Skill
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSkill(skill.id)}
+                              aria-label={`Delete saved skill ${skill.skillName}`}
+                              className="p-2 text-zinc-400 hover:text-red-400 hover:bg-red-400/10 rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-400"
+                            >
+                              <Trash2 size={16} aria-hidden="true" />
+                            </button>
+                          </div>
+                        </m.li>
+                      ))}
+                    </AnimatePresence>
+                  </ul>
+                )}
+              </div>
+            </div>
+          </dialog>
+
+          {/* Native modal <dialog>: Firebase Auth Help */}
+          <dialog
+            ref={authDialogRef}
+            aria-labelledby="auth-help-title"
+            onClose={() => setAuthError(null)}
+            className="app-dialog"
+            {...({ closedby: 'any' } as Record<string, string>)}
+          >
+            {authError && (
+              <div className="bg-zinc-900 border border-zinc-800 rounded-xl w-full max-h-[80vh] flex flex-col shadow-2xl overflow-hidden">
+                <div className="flex items-center justify-between p-4 border-b border-zinc-800 bg-red-950/20 shrink-0">
+                  <div className="flex items-center gap-2.5 text-red-400">
+                    <AlertTriangle size={20} aria-hidden="true" />
+                    <h1 id="auth-help-title" className="text-base font-semibold">
+                      Firebase Authentication Help
+                    </h1>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => authDialogRef.current?.close()}
+                    aria-label="Close authentication help dialog"
+                    className="text-zinc-400 hover:text-white transition-colors p-1.5 rounded-md hover:bg-zinc-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400"
+                  >
+                    <X size={18} aria-hidden="true" />
+                  </button>
                 </div>
-                <div className="pl-8 space-y-2 text-sm text-zinc-400">
-                  <p>
-                    If the error mentions <code className="text-zinc-300 font-mono bg-zinc-800 px-1 py-0.5 rounded">requests-from-referer</code>, your Google Cloud API key has website security restrictions enabled. Add this site to the allowlist:
-                  </p>
-                  <ol className="list-decimal pl-4 space-y-1 bg-zinc-950/40 p-3 rounded-lg border border-zinc-800/60">
-                    <li>
-                      Go to the {" "}
-                      <a 
-                        href="https://console.cloud.google.com/apis/credentials?project=landing-zone-demo-341118" 
-                        target="_blank" 
-                        rel="noopener noreferrer"
-                        className="text-blue-400 hover:underline inline-flex items-center gap-1"
-                      >
-                        GCP Credentials Console <ExternalLink size={12} />
-                      </a>
-                    </li>
-                    <li>Locate and edit your browser API key.</li>
-                    <li>Under <strong>Website restrictions</strong>, add these HTTP Referrers:</li>
-                  </ol>
-                  
-                  <div className="space-y-2 pt-1">
-                    <div className="flex items-center justify-between p-2.5 bg-zinc-950 rounded border border-zinc-800 text-xs font-mono">
-                      <span>https://ais-dev-lmqt3usnnb5hdlu5zvnc33-96902608111.europe-west2.run.app/*</span>
-                      <button 
-                        onClick={() => handleCopy("https://ais-dev-lmqt3usnnb5hdlu5zvnc33-96902608111.europe-west2.run.app/*", "dev_ref")}
-                        className="text-blue-400 hover:text-blue-300 flex items-center gap-1"
-                      >
-                        {copiedKey === "dev_ref" ? <Check size={14} className="text-green-400" /> : <Copy size={14} />}
-                        {copiedKey === "dev_ref" ? "Copied" : "Copy"}
-                      </button>
+
+                <div className="p-5 space-y-5 overflow-y-auto">
+                  <div>
+                    <p className="text-sm text-zinc-300">
+                      Firebase returned an error during Google Sign-In. Ensure your current origin is allowlisted under both GCP API Key Website Restrictions and Firebase Authorized Domains:
+                    </p>
+                    <div className="mt-3 p-3 bg-zinc-950 rounded-lg border border-zinc-800 text-xs font-mono text-zinc-400 break-all">
+                      <span className="text-red-400 font-semibold uppercase">Error ({authError.code}):</span>{' '}
+                      {authError.message}
                     </div>
-                    <div className="flex items-center justify-between p-2.5 bg-zinc-950 rounded border border-zinc-800 text-xs font-mono">
-                      <span>https://ais-pre-lmqt3usnnb5hdlu5zvnc33-96902608111.europe-west2.run.app/*</span>
-                      <button 
-                        onClick={() => handleCopy("https://ais-pre-lmqt3usnnb5hdlu5zvnc33-96902608111.europe-west2.run.app/*", "pre_ref")}
-                        className="text-blue-400 hover:text-blue-300 flex items-center gap-1"
-                      >
-                        {copiedKey === "pre_ref" ? <Check size={14} className="text-green-400" /> : <Copy size={14} />}
-                        {copiedKey === "pre_ref" ? "Copied" : "Copy"}
-                      </button>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <h2 className="text-sm font-semibold text-zinc-200 flex items-center gap-2">
+                      <span className="flex items-center justify-center w-5 h-5 rounded-full bg-blue-600/20 text-blue-400 text-xs font-bold tabular-nums">
+                        1
+                      </span>
+                      GCP API Key HTTP Referrer
+                    </h2>
+                    <div className="pl-7 space-y-2 text-xs text-zinc-400">
+                      <p>
+                        In{' '}
+                        <a
+                          href="https://console.cloud.google.com/apis/credentials"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-blue-400 hover:underline inline-flex items-center gap-1"
+                        >
+                          GCP Credentials Console <ExternalLink size={11} aria-hidden="true" />
+                        </a>
+                        , allow this referrer on your browser API key:
+                      </p>
+                      <div className="flex items-center justify-between gap-2 p-2.5 bg-zinc-950 rounded border border-zinc-800 font-mono text-zinc-300">
+                        <span className="truncate">{`${currentOrigin}/*`}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopy(`${currentOrigin}/*`, 'origin_ref')}
+                          aria-label="Copy HTTP referrer URL"
+                          className="text-blue-400 hover:text-blue-300 flex items-center gap-1 shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400 rounded"
+                        >
+                          {copiedKey === 'origin_ref' ? (
+                            <Check size={14} aria-hidden="true" className="text-green-400" />
+                          ) : (
+                            <Copy size={14} aria-hidden="true" />
+                          )}
+                          <span>{copiedKey === 'origin_ref' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <h2 className="text-sm font-semibold text-zinc-200 flex items-center gap-2">
+                      <span className="flex items-center justify-center w-5 h-5 rounded-full bg-blue-600/20 text-blue-400 text-xs font-bold tabular-nums">
+                        2
+                      </span>
+                      Firebase Auth Authorized Domain
+                    </h2>
+                    <div className="pl-7 space-y-2 text-xs text-zinc-400">
+                      <p>
+                        In{' '}
+                        <a
+                          href="https://console.firebase.google.com/"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-blue-400 hover:underline inline-flex items-center gap-1"
+                        >
+                          Firebase Console → Authentication → Settings <ExternalLink size={11} aria-hidden="true" />
+                        </a>
+                        , add this authorized domain:
+                      </p>
+                      <div className="flex items-center justify-between gap-2 p-2.5 bg-zinc-950 rounded border border-zinc-800 font-mono text-zinc-300">
+                        <span className="truncate">{currentHost}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopy(currentHost, 'origin_host')}
+                          aria-label="Copy authorized domain"
+                          className="text-blue-400 hover:text-blue-300 flex items-center gap-1 shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400 rounded"
+                        >
+                          {copiedKey === 'origin_host' ? (
+                            <Check size={14} aria-hidden="true" className="text-green-400" />
+                          ) : (
+                            <Copy size={14} aria-hidden="true" />
+                          )}
+                          <span>{copiedKey === 'origin_host' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
-              </div>
 
-              {/* Step 2: Firebase Auth Authorized Domains */}
-              <div className="space-y-3 pt-2">
-                <div className="flex items-center gap-2">
-                  <span className="flex items-center justify-center w-6 h-6 rounded-full bg-blue-600/20 text-blue-400 text-xs font-bold">2</span>
-                  <h3 className="text-sm font-semibold text-zinc-200">Add Domains to Firebase Auth</h3>
-                </div>
-                <div className="pl-8 space-y-2 text-sm text-zinc-400">
-                  <p>
-                    Ensure both development and production domains are registerd inside Firebase Authentication:
-                  </p>
-                  <ol className="list-decimal pl-4 space-y-1 bg-zinc-950/40 p-3 rounded-lg border border-zinc-800/60">
-                    <li>
-                      Go to the {" "}
-                      <a 
-                        href="https://console.firebase.google.com/project/landing-zone-demo-341118/authentication/settings" 
-                        target="_blank" 
-                        rel="noopener noreferrer"
-                        className="text-blue-400 hover:underline inline-flex items-center gap-1"
-                      >
-                        Firebase Authentication Settings <ExternalLink size={12} />
-                      </a>
-                    </li>
-                    <li>Click on <strong>Authorized Domains</strong> &rarr; <strong>Add domain</strong>.</li>
-                    <li>Add the domains listed below:</li>
-                  </ol>
-
-                  <div className="space-y-2 pt-1">
-                    <div className="flex items-center justify-between p-2.5 bg-zinc-950 rounded border border-zinc-800 text-xs font-mono">
-                      <span>ais-dev-lmqt3usnnb5hdlu5zvnc33-96902608111.europe-west2.run.app</span>
-                      <button 
-                        onClick={() => handleCopy("ais-dev-lmqt3usnnb5hdlu5zvnc33-96902608111.europe-west2.run.app", "dev_domain")}
-                        className="text-blue-400 hover:text-blue-300 flex items-center gap-1"
-                      >
-                        {copiedKey === "dev_domain" ? <Check size={14} className="text-green-400" /> : <Copy size={14} />}
-                        {copiedKey === "dev_domain" ? "Copied" : "Copy"}
-                      </button>
-                    </div>
-                    <div className="flex items-center justify-between p-2.5 bg-zinc-950 rounded border border-zinc-800 text-xs font-mono">
-                      <span>ais-pre-lmqt3usnnb5hdlu5zvnc33-96902608111.europe-west2.run.app</span>
-                      <button 
-                        onClick={() => handleCopy("ais-pre-lmqt3usnnb5hdlu5zvnc33-96902608111.europe-west2.run.app", "pre_domain")}
-                        className="text-blue-400 hover:text-blue-300 flex items-center gap-1"
-                      >
-                        {copiedKey === "pre_domain" ? <Check size={14} className="text-green-400" /> : <Copy size={14} />}
-                        {copiedKey === "pre_domain" ? "Copied" : "Copy"}
-                      </button>
-                    </div>
-                  </div>
+                <div className="p-4 border-t border-zinc-800 bg-zinc-950 flex justify-end shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => authDialogRef.current?.close()}
+                    className="px-4 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-sm font-medium rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400"
+                  >
+                    Close
+                  </button>
                 </div>
               </div>
-            </div>
-
-            <div className="p-4 border-t border-zinc-800 bg-zinc-950 flex justify-end">
-              <button 
-                onClick={() => setAuthError(null)}
-                className="px-5 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-sm font-medium rounded-lg transition-colors"
-              >
-                Close
-              </button>
-            </div>
-          </div>
+            )}
+          </dialog>
         </div>
-      )}
-    </div>
+      </LazyMotion>
+    </MotionConfig>
   );
 }

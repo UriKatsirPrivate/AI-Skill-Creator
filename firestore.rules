@@ -13,6 +13,8 @@
 //   - skillMdContent: string (required) - The content of the SKILL.md file
 //   - optionalArtifacts: string (required) - JSON stringified optional artifacts
 //   - samplePromptText: string (required) - A sample prompt for the skill
+//   - triggerTests: string (optional) - JSON stringified trigger test cases (positive & near-miss negative)
+//   - evalChecklist: string (optional) - JSON stringified compliance checklist assertions
 //   - messageToUser: string (required) - A message to the user
 //   - createdAt: timestamp (required, immutable) - When the skill was created
 //
@@ -74,13 +76,15 @@ service cloud.firestore {
     // ===============================================================
     
     function isValidSkill(data) {
-      return hasOnlyAllowedFields(['uid', 'skillName', 'folderStructure', 'skillMdContent', 'optionalArtifacts', 'samplePromptText', 'messageToUser', 'createdAt']) &&
+      return hasOnlyAllowedFields(['uid', 'skillName', 'folderStructure', 'skillMdContent', 'optionalArtifacts', 'samplePromptText', 'triggerTests', 'evalChecklist', 'messageToUser', 'createdAt']) &&
              data.uid is string && data.uid.size() > 0 && data.uid.size() < 100 &&
              data.skillName is string && data.skillName.size() > 0 && data.skillName.size() < 200 &&
              data.folderStructure is string && data.folderStructure.size() < 100000 &&
              data.skillMdContent is string && data.skillMdContent.size() < 1000000 &&
              data.optionalArtifacts is string && data.optionalArtifacts.size() < 1000000 &&
              data.samplePromptText is string && data.samplePromptText.size() < 100000 &&
+             (!('triggerTests' in data) || (data.triggerTests is string && data.triggerTests.size() < 100000)) &&
+             (!('evalChecklist' in data) || (data.evalChecklist is string && data.evalChecklist.size() < 100000)) &&
              data.messageToUser is string && data.messageToUser.size() < 100000 &&
              data.createdAt is timestamp;
     }

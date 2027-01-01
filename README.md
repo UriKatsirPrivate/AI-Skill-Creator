@@ -1,19 +1,14 @@
 # AI Skill Creator
 
-AI Skill Creator is a powerful tool designed to help developers and AI engineers dynamically generate, manage, and test **AI Skills**. It provides a streamlined workflow for taking a natural language use case and turning it into a structured set of artifacts compatible with modern AI agent frameworks.
+AI Skill Creator helps developers and domain experts turn natural-language use cases into complete, portable **Agent Skills** following the open [agentskills.io](https://agentskills.io) specification — compatible with Gemini CLI, Claude Code, Claude App, Cursor, Codex, and GitHub Copilot.
 
 ## Features
 
-- **Dynamic Skill Generation**: Uses Gemini Helium (`gemini-helium`) via Vertex AI to generate comprehensive skill artifacts.
-- **Hierarchical Visualization**: View your skill's folder structure in a clear, nested tree view.
-- **Firebase Integration**:
-  - **Secure Authentication**: Google Sign-in via Firebase Auth.
-  - **Data Persistence**: Save, load, and manage your skills using Cloud Firestore.
-- **Artifact Management**:
-  - **SKILL.md Generation**: Automatically creates the core instruction file with YAML frontmatter.
-  - **Optional Artifacts**: Generates supporting scripts, references, and assets.
-  - **Python Test Scripts**: Provides ready-to-use Python code to test your skill.
-- **Export Capabilities**: Download your entire skill structure as a ZIP archive for local development or deployment.
+- **Portable Skill Generation**: Uses Gemini Helium (`gemini-helium`) via Vertex AI to generate `<skillName>/SKILL.md` plus supporting `scripts/`, `references/`, and `assets/` using only the 6 universal `agentskills.io` frontmatter fields (`name`, `description`, `license`, `compatibility`, `metadata`, `allowed-tools`).
+- **Built-in Spec & Security Validator**: Automatically checks frontmatter syntax, 64-char kebab-case naming, built-in name collisions, third-person triggerable descriptions, 500-line / 5,000-token budgets, direct links to optional artifacts, reference TOCs, unscoped `Bash` in `allowed-tools`, and hardcoded secret patterns.
+- **Evals ("Did it open? Did it obey?")**: Generates positive and near-miss negative trigger prompts plus a behavioral compliance checklist, viewable in the **Evals** tab and runnable via the standalone Python eval harness (`test_<skill>.py`, including with-vs-without comparison and `--judge` grading).
+- **Clean ZIP Export & Install Guide**: Downloads a clean `<skillName>.zip` containing only `<skillName>/SKILL.md` and its supporting folders (ready for direct Claude App upload or unzipping into `.claude/skills/`, `~/.claude/skills/`, or `.gemini/skills/`), with `test_<skill>.py` downloadable separately.
+- **Firebase Integration**: Google Sign-in via Firebase Auth and per-user persistence in Cloud Firestore.
 
 ## Getting Started
 
@@ -28,6 +23,7 @@ AI Skill Creator is a powerful tool designed to help developers and AI engineers
 2. **Firebase Configuration**:
    - The app expects a `firebase-applet-config.json` file in the root directory.
    - Ensure your domain (e.g., `skill.genaitools.cloud`) is added to the **Authorized Domains** list in the Firebase Console.
+   - Deploy `firestore.rules` so the optional `triggerTests` and `evalChecklist` fields are accepted on writes.
 
 ### Development
 
@@ -37,15 +33,21 @@ npm install
 
 # Start the development server (Express + Vite)
 npm run dev
+
+# Type-check and run validator/export unit tests
+npm run lint && npm test
 ```
 
 ## Project Structure
 
-- `src/components/`: React components for the Chat and Artifacts panels.
+- `src/components/`: React components for the Chat and Artifacts panels (including the Evals tab and install guide).
+- `src/lib/validator.ts`: Portable `agentskills.io` spec, progressive-disclosure, and security validator.
+- `src/lib/exportUtils.ts`: Zip-slip-safe path normalization and Python evaluation harness generator.
 - `src/services/geminiService.ts`: Thin client that calls the server's `/api/generate` endpoint — no Gemini SDK or credentials on the client.
 - `src/firebase.ts`: Firebase initialization and configuration.
 - `server.ts`: Express server exposing `/api/generate` and serving the built app.
 - `server/gemini.ts`: Server-side Gemini integration — calls Vertex AI via Application Default Credentials.
+- `tests/validator.test.ts`: Unit tests for skill validation, ZIP path sanitization, and Python harness generation.
 - `firestore.rules`: Security rules for protecting user data in Firestore.
 
 ## Deployment
@@ -62,7 +64,7 @@ This builds the `Dockerfile`, pushes the image to Artifact Registry, and deploys
 
 - **Least Privilege**: Firestore rules ensure users can only access their own data; the Cloud Run runtime service account only holds `roles/aiplatform.user`.
 - **No API Keys**: Gemini is called server-side via Vertex AI using Application Default Credentials, so there is no API key to leak, store, or rotate.
-- **Sanitized Exports**: Downloaded skill ZIPs and generated test scripts sanitize AI-produced file paths and escape string content to prevent path traversal and injection.
+- **Sanitized Exports & Safe Skill Linting**: Downloaded ZIPs sanitize file paths against traversal, Python eval scripts embed payloads via JSON encoding to prevent string breakout, and the validator flags unscoped `Bash` permissions and accidental hardcoded secrets.
 
 ## License
 

@@ -16,7 +16,7 @@ const generateRequestSchema = z.object({
     .array(
       z.object({
         role: z.enum(["user", "model"]),
-        parts: z.array(z.object({ text: z.string().max(20000) })),
+        parts: z.array(z.object({ text: z.string().max(100000) })),
       })
     )
     .max(200),
@@ -30,7 +30,7 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
-  app.use(express.json());
+  app.use(express.json({ limit: "2mb" }));
 
   // API routes FIRST
   app.post("/api/generate", async (req, res) => {

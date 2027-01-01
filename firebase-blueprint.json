@@ -29,6 +29,14 @@
           "type": "string",
           "description": "A sample prompt for the skill"
         },
+        "triggerTests": {
+          "type": "string",
+          "description": "JSON stringified trigger test cases (positive and near-miss negative prompts)"
+        },
+        "evalChecklist": {
+          "type": "string",
+          "description": "JSON stringified behavioral compliance checklist items"
+        },
         "messageToUser": {
           "type": "string",
           "description": "A message to the user"
