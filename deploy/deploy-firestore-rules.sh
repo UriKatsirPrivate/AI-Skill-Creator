@@ -2,6 +2,10 @@
 # Publish firestore.rules to the configured Cloud Firestore database via the
 # Firebase Rules REST API (no firebase-tools CLI required).
 #
+# Environment variables (all optional):
+#   AISKILL_PROJECT       GCP project ID (default: firebase-applet-config.json projectId, then active gcloud project)
+#   AISKILL_FIRESTORE_DB  Firestore database ID (default: firebase-applet-config.json firestoreDatabaseId, then "(default)")
+#
 # Usage:
 #   deploy/deploy-firestore-rules.sh
 #   AISKILL_PROJECT=my-proj AISKILL_FIRESTORE_DB='(default)' deploy/deploy-firestore-rules.sh
@@ -16,14 +20,22 @@ if [[ ! -f "$RULES_FILE" ]]; then
   exit 1
 fi
 
-read -r DEFAULT_PROJECT DEFAULT_DB < <(
-  python3 - "$CONFIG_FILE" <<'PY'
+DEFAULT_PROJECT=""
+DEFAULT_DB=""
+if [[ -f "$CONFIG_FILE" ]]; then
+  {
+    IFS= read -r DEFAULT_PROJECT || true
+    IFS= read -r DEFAULT_DB || true
+  } < <(
+    python3 - "$CONFIG_FILE" <<'PY'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     cfg = json.load(f)
-print(cfg.get("projectId", ""), cfg.get("firestoreDatabaseId", "(default)"))
+print(cfg.get("projectId") or "")
+print(cfg.get("firestoreDatabaseId") or "")
 PY
-)
+  )
+fi
 
 PROJECT="${AISKILL_PROJECT:-${DEFAULT_PROJECT:-$(gcloud config get-value project)}}"
 DATABASE="${AISKILL_FIRESTORE_DB:-${DEFAULT_DB:-(default)}}"
@@ -69,7 +81,12 @@ EOF
 RULESET_NAME="$(python3 -c "import json,sys; print(json.load(sys.stdin)['name'])" <<< "$CREATE_RESP")"
 echo "  Created ruleset: $RULESET_NAME"
 
-RELEASE_NAME="projects/${PROJECT}/releases/cloud.firestore/${DATABASE}"
+if [[ "$DATABASE" == "(default)" ]]; then
+  RELEASE_NAME="projects/${PROJECT}/releases/cloud.firestore"
+else
+  RELEASE_NAME="projects/${PROJECT}/releases/cloud.firestore/${DATABASE}"
+fi
+
 RELEASE_PAYLOAD="$(python3 - "$RELEASE_NAME" "$RULESET_NAME" <<'PY'
 import json, sys
 print(json.dumps({

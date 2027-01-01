@@ -1,7 +1,7 @@
 import { GoogleGenAI, Type } from "@google/genai";
-import type { AllowedModel, ConversationTurn, GenerationStageId } from "../src/types";
-import { extractThoughtPreview, inspectPartialSkillJson } from "../src/lib/streamProgress";
-import { isRateLimitError, withRetry } from "./resilience";
+import type { AllowedModel, ConversationTurn, GenerationStageId } from "../src/types.ts";
+import { extractThoughtPreview, inspectPartialSkillJson } from "../src/lib/streamProgress.ts";
+import { isRateLimitError, withRetry, type RetryOptions } from "./resilience.ts";
 
 const systemInstruction = `You are an expert AI engineer and Agent Skill Creator following the open Agent Skills specification (agentskills.io), compatible with Gemini CLI, Claude Code, Claude App, Cursor, Codex, and GitHub Copilot.
 Your task is to take a user's use case and dynamically generate all necessary artifacts to build a complete, portable, high-signal Agent Skill along with trigger tests and an evaluation checklist.
@@ -136,26 +136,63 @@ function getVertexClient(): GoogleGenAI {
   return client;
 }
 
+export interface GeminiClientLike {
+  chats: {
+    create: (params: {
+      model: string;
+      config: Record<string, unknown>;
+      history: ConversationTurn[];
+    }) => {
+      sendMessage: (params: { message: string }) => Promise<{ text?: string }>;
+      sendMessageStream: (params: {
+        message: string;
+      }) => Promise<
+        AsyncIterable<{
+          candidates?: Array<{
+            content?: {
+              parts?: Array<{ text?: string; thought?: boolean }>;
+            };
+          }>;
+        }>
+      >;
+    };
+  };
+}
+
+export interface GeminiCallOptions {
+  client?: GeminiClientLike;
+  retry?: Pick<RetryOptions, "maxRetries" | "baseMs" | "maxMs" | "rand">;
+}
+
+function createSkillChat(
+  ai: GeminiClientLike,
+  model: AllowedModel,
+  history: ConversationTurn[],
+  extraConfig?: Record<string, unknown>
+) {
+  return ai.chats.create({
+    model,
+    config: {
+      systemInstruction,
+      responseMimeType: "application/json",
+      responseSchema,
+      ...extraConfig,
+    },
+    history,
+  });
+}
+
 export async function generateSkillResponse(
   model: AllowedModel,
   history: ConversationTurn[],
   message: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: GeminiCallOptions
 ): Promise<string> {
   return withRetry(
     async () => {
-      const ai = getVertexClient();
-
-      const chat = ai.chats.create({
-        model,
-        config: {
-          systemInstruction,
-          responseMimeType: "application/json",
-          responseSchema,
-        },
-        history,
-      });
-
+      const ai = options?.client ?? getVertexClient();
+      const chat = createSkillChat(ai, model, history);
       const response = await chat.sendMessage({ message });
 
       if (typeof response.text !== "string" || !response.text.trim()) {
@@ -164,7 +201,7 @@ export async function generateSkillResponse(
 
       return response.text;
     },
-    { signal }
+    { signal, ...options?.retry }
   );
 }
 
@@ -173,24 +210,17 @@ export async function generateSkillResponseStream(
   history: ConversationTurn[],
   message: string,
   onProgress: (event: StreamProgressEvent) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: GeminiCallOptions
 ): Promise<string> {
   try {
     return await withRetry(
       async () => {
-        const ai = getVertexClient();
-
-        const chat = ai.chats.create({
-          model,
-          config: {
-            systemInstruction,
-            responseMimeType: "application/json",
-            responseSchema,
-            thinkingConfig: {
-              includeThoughts: true,
-            },
+        const ai = options?.client ?? getVertexClient();
+        const chat = createSkillChat(ai, model, history, {
+          thinkingConfig: {
+            includeThoughts: true,
           },
-          history,
         });
 
         onProgress({
@@ -226,9 +256,8 @@ export async function generateSkillResponseStream(
             }
           }
 
-          const thoughtPreview = extractThoughtPreview(accumulatedThought);
-
           if (accumulatedJson.length === 0) {
+            const thoughtPreview = extractThoughtPreview(accumulatedThought);
             if (thoughtPreview && thoughtPreview !== lastThoughtPreview) {
               lastThoughtPreview = thoughtPreview;
               onProgress({
@@ -283,6 +312,7 @@ export async function generateSkillResponseStream(
       },
       {
         signal,
+        ...options?.retry,
         onRetry: ({ attempt, maxRetries, delayMs, error }) => {
           const secs = (delayMs / 1000).toFixed(1);
           const reason = isRateLimitError(error)

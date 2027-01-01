@@ -1,9 +1,17 @@
+import type { FolderEntry } from '../types';
+
 export interface TreeNode {
   name: string;
   type: 'folder' | 'file';
   path: string;
   children: Record<string, TreeNode>;
   sortedChildren: TreeNode[];
+}
+
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function createEmptyChildren(): Record<string, TreeNode> {
+  return Object.create(null) as Record<string, TreeNode>;
 }
 
 function finalizeTree(node: TreeNode): TreeNode {
@@ -17,18 +25,24 @@ function finalizeTree(node: TreeNode): TreeNode {
   return node;
 }
 
-export function buildTree(items: { path: string; type: string }[]): TreeNode {
+export function buildTree(items: readonly FolderEntry[]): TreeNode {
   const root: TreeNode = {
     name: 'root',
     type: 'folder',
     path: '',
-    children: {},
+    children: createEmptyChildren(),
     sortedChildren: [],
   };
 
+  if (!Array.isArray(items)) {
+    return finalizeTree(root);
+  }
+
   for (const item of items) {
     if (!item || typeof item.path !== 'string') continue;
-    const parts = item.path.split(/[\\/]+/).filter(Boolean);
+    const parts = item.path
+      .split(/[\\/]+/)
+      .filter((seg) => Boolean(seg) && !RESERVED_KEYS.has(seg));
     if (parts.length === 0) continue;
 
     let current = root;
@@ -40,12 +54,12 @@ export function buildTree(items: { path: string; type: string }[]): TreeNode {
       currentPath = currentPath ? `${currentPath}/${part}` : part;
       const itemType: 'folder' | 'file' = item.type === 'folder' ? 'folder' : 'file';
 
-      if (!current.children[part]) {
+      if (!Object.hasOwn(current.children, part)) {
         current.children[part] = {
           name: part,
           type: isLast ? itemType : 'folder',
           path: currentPath,
-          children: {},
+          children: createEmptyChildren(),
           sortedChildren: [],
         };
       } else if (!isLast) {

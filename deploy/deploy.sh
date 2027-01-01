@@ -20,6 +20,16 @@
 #   AISKILL_REGION=us-central1 deploy/deploy.sh
 set -euo pipefail
 
+validate_var() {
+  local name="$1"
+  local val="$2"
+  local pattern="$3"
+  if [[ ! "$val" =~ $pattern ]]; then
+    echo "Error: Invalid ${name} value: ${val}" >&2
+    exit 1
+  fi
+}
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROJECT="${AISKILL_PROJECT:-$(gcloud config get-value project)}"
 REGION="${AISKILL_REGION:-us-west1}"
@@ -27,28 +37,19 @@ SERVICE="${AISKILL_SERVICE:-ai-skill-creator}"
 GOOGLE_CLOUD_LOCATION="${AISKILL_VERTEX_LOCATION:-global}"
 RUN_SA_EMAIL="ai-skill-creator-run@${PROJECT}.iam.gserviceaccount.com"
 
-for pair in \
-  "PROJECT:$PROJECT:^[a-z][a-z0-9-]{4,28}[a-z0-9]$" \
-  "REGION:$REGION:^[a-z]+-[a-z]+[0-9]$" \
-  "SERVICE:$SERVICE:^[a-z][a-z0-9-]{0,62}$" \
-  "GOOGLE_CLOUD_LOCATION:$GOOGLE_CLOUD_LOCATION:^(global|[a-z]+-[a-z]+[0-9])$"; do
-  name="${pair%%:*}"
-  rest="${pair#*:}"
-  val="${rest%%:*}"
-  pattern="${rest#*:}"
-  if [[ ! "$val" =~ $pattern ]]; then
-    echo "Error: Invalid $name value: $val" >&2
-    exit 1
-  fi
-done
+validate_var "PROJECT" "$PROJECT" '^[a-z][a-z0-9-]{4,28}[a-z0-9]$'
+validate_var "REGION" "$REGION" '^[a-z]+-[a-z]+[0-9]+$'
+validate_var "SERVICE" "$SERVICE" '^[a-z][a-z0-9-]{0,62}$'
+validate_var "GOOGLE_CLOUD_LOCATION" "$GOOGLE_CLOUD_LOCATION" '^(global|[a-z]+-[a-z]+[0-9]+)$'
 
 echo "  PROJECT=$PROJECT REGION=$REGION SERVICE=$SERVICE"
 echo "  RUN_SA_EMAIL=$RUN_SA_EMAIL"
 echo "  GOOGLE_CLOUD_LOCATION=$GOOGLE_CLOUD_LOCATION"
 
-"$REPO_ROOT/deploy/deploy-firestore-rules.sh"
+AISKILL_PROJECT="$PROJECT" "$REPO_ROOT/deploy/deploy-firestore-rules.sh"
 
 gcloud builds submit "$REPO_ROOT" \
+  --project="$PROJECT" \
   --config "$REPO_ROOT/deploy/cloudbuild.yaml" \
   --substitutions="_REGION=$REGION,\
 _SERVICE=$SERVICE,\
@@ -56,7 +57,9 @@ _RUN_SA_EMAIL=$RUN_SA_EMAIL,\
 _GOOGLE_CLOUD_LOCATION=$GOOGLE_CLOUD_LOCATION"
 
 read -r REVISION SERVICE_URL < <(
-  gcloud run services describe "$SERVICE" --region="$REGION" \
+  gcloud run services describe "$SERVICE" \
+    --project="$PROJECT" \
+    --region="$REGION" \
     --format='value(status.latestReadyRevisionName,status.url)'
 )
 echo "== New revision =="

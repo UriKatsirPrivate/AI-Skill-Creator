@@ -164,3 +164,61 @@ test('generateSkillResponseStream handles CRLF SSE frames and structured SSE err
     }
   );
 });
+
+test('generateSkillResponseStream wraps malformed SSE JSON in ApiError and handles split UTF-8 chunks', async () => {
+  const encoder = new TextEncoder();
+
+  // Malformed JSON frame -> ApiError (not raw SyntaxError)
+  await withMockFetch(
+    async () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: progress\ndata: {bad json\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    },
+    async () => {
+      await assert.rejects(
+        () =>
+          generateSkillResponseStream('gemini-helium', [], 'hello', () => {}, {
+            idToken: 'tok',
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof ApiError);
+          assert.equal(err.code, 'INTERNAL_ERROR');
+          return true;
+        }
+      );
+    }
+  );
+
+  // Split multibyte UTF-8 emoji across chunks + trailing frame without blank line terminator
+  const fullBytes = encoder.encode('event: done\ndata: {"text":"{\\"ok\\":\\"🚀\\"}"}');
+  const splitAt = fullBytes.length - 6; // splits inside the 4-byte emoji
+  await withMockFetch(
+    async () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(fullBytes.slice(0, splitAt));
+          controller.enqueue(fullBytes.slice(splitAt));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    },
+    async () => {
+      const text = await generateSkillResponseStream('gemini-helium', [], 'hello', () => {}, {
+        idToken: 'tok',
+      });
+      assert.equal(text, '{"ok":"🚀"}');
+    }
+  );
+});

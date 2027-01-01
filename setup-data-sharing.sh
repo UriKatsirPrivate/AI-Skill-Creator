@@ -15,6 +15,8 @@ set -euo pipefail
 # which this script treats as success.
 #
 # Usage: ./setup-data-sharing.sh [PROJECT] [LOCATION] [MODEL ...]
+#   Defaults: PROJECT=$ANTHROPIC_VERTEX_PROJECT_ID (or landing-zone-demo-341118)
+#             LOCATION=$CLOUD_ML_REGION (or global)
 
 PROJECT="${1:-${ANTHROPIC_VERTEX_PROJECT_ID:-landing-zone-demo-341118}}"
 LOCATION="${2:-${CLOUD_ML_REGION:-global}}"
@@ -23,6 +25,23 @@ MODELS=("$@")
 if [[ ${#MODELS[@]} -eq 0 ]]; then
   MODELS=(claude-fable-5 claude-opus-4-8 claude-fable-5-1 claude-fable-5-2 claude-sonnet-5-6 claude-opus-5-6)
 fi
+
+if [[ ! "${PROJECT}" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
+  echo "Error: Invalid GCP project ID: ${PROJECT}" >&2
+  exit 1
+fi
+
+if [[ ! "${LOCATION}" =~ ^(global|[a-z]+-[a-z]+[0-9]+)$ ]]; then
+  echo "Error: Invalid Vertex AI location: ${LOCATION}" >&2
+  exit 1
+fi
+
+for MODEL in "${MODELS[@]}"; do
+  if [[ ! "${MODEL}" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+    echo "Error: Invalid model ID: ${MODEL}" >&2
+    exit 1
+  fi
+done
 
 # The global location uses the global host; regional locations use a regional host.
 if [[ "${LOCATION}" == "global" ]]; then
@@ -37,16 +56,21 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 TOKEN="$(gcloud auth application-default print-access-token)"
+trap 'unset TOKEN' EXIT
 
 echo "Enabling Anthropic data sharing for project ${PROJECT} @ ${LOCATION}"
 for MODEL in "${MODELS[@]}"; do
   url="https://${HOST}/v1beta1/projects/${PROJECT}/locations/${LOCATION}/publishers/anthropic/models/${MODEL}:setPublisherModelConfig"
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
-    -H "Authorization: Bearer ${TOKEN}" \
-    -H "X-Goog-User-Project: ${PROJECT}" \
-    -H "Content-Type: application/json" \
-    -d '{"publisherModelConfig":{"dataSharingEnabledProvider":"ANTHROPIC"}}' \
-    "${url}")
+  code=$(
+    curl -sS -o /dev/null -w '%{http_code}' -X POST \
+      --config - \
+      -H "X-Goog-User-Project: ${PROJECT}" \
+      -H "Content-Type: application/json" \
+      -d '{"publisherModelConfig":{"dataSharingEnabledProvider":"ANTHROPIC"}}' \
+      "${url}" <<EOF
+header = "Authorization: Bearer ${TOKEN}"
+EOF
+  )
   case "${code}" in
     200) echo "  - ${MODEL}: enabled" ;;
     409) echo "  - ${MODEL}: already enabled" ;;
@@ -58,17 +82,18 @@ echo
 echo "Verifying via fetchPublisherModelConfig:"
 for MODEL in "${MODELS[@]}"; do
   url="https://${HOST}/v1beta1/projects/${PROJECT}/locations/${LOCATION}/publishers/anthropic/models/${MODEL}:fetchPublisherModelConfig"
-  provider=$(curl -sS --fail-with-body -X GET \
-    -H "Authorization: Bearer ${TOKEN}" \
-    -H "X-Goog-User-Project: ${PROJECT}" \
-    "${url}" \
-    | python3 -c "import json,sys;print(json.load(sys.stdin).get('dataSharingEnabledProvider','<unset>'))")
+  provider=$(
+    curl -sS --fail-with-body -X GET \
+      --config - \
+      -H "X-Goog-User-Project: ${PROJECT}" \
+      "${url}" <<EOF \
+      | python3 -c "import json,sys;print(json.load(sys.stdin).get('dataSharingEnabledProvider','<unset>'))"
+header = "Authorization: Bearer ${TOKEN}"
+EOF
+  )
   echo "  - ${MODEL}: dataSharingEnabledProvider=${provider}"
   if [[ "${provider}" != "ANTHROPIC" ]]; then
     echo "    WARNING: expected ANTHROPIC" >&2
     exit 1
   fi
 done
-
-# echo
-# echo "Done. Retry Claude Code; the 403 on gated models should be gone."

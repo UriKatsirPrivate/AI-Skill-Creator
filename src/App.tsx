@@ -17,7 +17,7 @@ import {
   SkillArtifacts,
 } from './types';
 import { ApiError, generateSkillResponseStream } from './services/geminiService';
-import { parseSkillArtifacts } from './lib/skillSchema';
+import { parseSavedSkillDoc, parseSkillArtifacts } from './lib/skillSchema';
 import { validateSkillMd } from './lib/validator';
 import {
   LogIn,
@@ -129,13 +129,22 @@ export default function App() {
   const [isResizing, setIsResizing] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'saved-partial' | 'error'>('idle');
   const [generationProgress, setGenerationProgress] = useState<GenerationProgress | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const historyRef = useRef<ConversationTurn[]>([]);
   const generationIdRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const userRef = useRef<User | null>(null);
+  const currentSkillIdRef = useRef<string | null>(null);
+  const currentArtifactsRef = useRef<SkillArtifacts | null>(null);
+  const prevUidRef = useRef<string | null>(null);
   const savedDialogRef = useRef<HTMLDialogElement>(null);
   const authDialogRef = useRef<HTMLDialogElement>(null);
   const resizeDragRef = useRef<{ startX: number; startWidth: number } | null>(null);
+
+  userRef.current = user;
+  currentSkillIdRef.current = currentSkillId;
+  currentArtifactsRef.current = currentArtifacts;
 
   const cancelActiveGeneration = useCallback(() => {
     generationIdRef.current += 1;
@@ -224,19 +233,35 @@ export default function App() {
     }
   };
 
+  const handleReset = useCallback(() => {
+    cancelActiveGeneration();
+    setMessages([]);
+    setCurrentArtifacts(null);
+    setCurrentSkillId(null);
+    setSaveStatus('idle');
+    historyRef.current = [];
+  }, [cancelActiveGeneration]);
+
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      const nextUid = currentUser?.uid ?? null;
+      if (prevUidRef.current !== null && prevUidRef.current !== nextUid) {
+        handleReset();
+      }
+      prevUidRef.current = nextUid;
       setUser(currentUser);
       setIsAuthReady(true);
     });
     return () => unsubscribe();
-  }, []);
+  }, [handleReset]);
+
+  const userUid = user?.uid ?? null;
 
   useEffect(() => {
-    if (isAuthReady && user) {
+    if (isAuthReady && userUid) {
       const q = query(
         collection(db, 'skills'),
-        where('uid', '==', user.uid),
+        where('uid', '==', userUid),
         orderBy('createdAt', 'desc')
       );
 
@@ -258,29 +283,21 @@ export default function App() {
     } else {
       setSavedSkills([]);
     }
-  }, [isAuthReady, user]);
+  }, [isAuthReady, userUid]);
 
-  const handleLogin = async () => {
+  const handleLogin = useCallback(async () => {
     try {
       setAuthError(null);
       await signInWithPopup(auth, googleProvider);
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error('Login error confirmed:', error);
+      const errObj = error as { code?: string; message?: string };
       setAuthError({
-        code: error.code || 'unknown',
-        message: error.message || 'An unknown authentication error occurred.',
+        code: typeof errObj?.code === 'string' ? errObj.code : 'unknown',
+        message: typeof errObj?.message === 'string' ? errObj.message : 'An unknown authentication error occurred.',
       });
     }
-  };
-
-  const handleReset = useCallback(() => {
-    cancelActiveGeneration();
-    setMessages([]);
-    setCurrentArtifacts(null);
-    setCurrentSkillId(null);
-    setSaveStatus('idle');
-    historyRef.current = [];
-  }, [cancelActiveGeneration]);
+  }, []);
 
   const handleLogout = async () => {
     cancelActiveGeneration();
@@ -292,274 +309,284 @@ export default function App() {
     }
   };
 
-  const writeSkillPayload = async (
-    payload: Record<string, unknown>,
-    targetUser: User,
-    targetSkillId: string | null,
-    expectedGenerationId?: number
-  ) => {
-    if (targetSkillId) {
-      await updateDoc(doc(db, 'skills', targetSkillId), payload);
-    } else {
-      const docRef = await addDoc(collection(db, 'skills'), {
-        ...payload,
-        uid: targetUser.uid,
-        createdAt: serverTimestamp(),
+  const writeSkillPayload = useCallback(
+    async (
+      payload: Record<string, unknown>,
+      targetUser: User,
+      targetSkillId: string | null,
+      effectiveGenerationId: number
+    ) => {
+      if (targetSkillId) {
+        await updateDoc(doc(db, 'skills', targetSkillId), payload);
+      } else {
+        const docRef = await addDoc(collection(db, 'skills'), {
+          ...payload,
+          uid: targetUser.uid,
+          createdAt: serverTimestamp(),
+        });
+        if (generationIdRef.current === effectiveGenerationId) {
+          setCurrentSkillId(docRef.id);
+        }
+      }
+    },
+    []
+  );
+
+  const saveSkillToFirestore = useCallback(
+    async (
+      newArtifacts: SkillArtifacts,
+      targetUser: User | null = userRef.current,
+      targetSkillId: string | null = currentSkillIdRef.current,
+      expectedGenerationId?: number
+    ) => {
+      if (!targetUser) return;
+      const effectiveGenerationId = expectedGenerationId ?? generationIdRef.current;
+      if (generationIdRef.current !== effectiveGenerationId) {
+        return;
+      }
+      setSaveStatus('saving');
+
+      const baseData = {
+        skillName: newArtifacts.skillName,
+        folderStructure: JSON.stringify(newArtifacts.folderStructure),
+        skillMdContent: newArtifacts.skillMdContent,
+        optionalArtifacts: JSON.stringify(newArtifacts.optionalArtifacts),
+        samplePromptText: newArtifacts.samplePromptText,
+        messageToUser: newArtifacts.messageToUser,
+      };
+
+      const fullData = {
+        ...baseData,
+        triggerTests: JSON.stringify(newArtifacts.triggerTests),
+        evalChecklist: JSON.stringify(newArtifacts.evalChecklist),
+      };
+
+      const isStillCurrent = () => generationIdRef.current === effectiveGenerationId;
+
+      try {
+        await writeSkillPayload(fullData, targetUser, targetSkillId, effectiveGenerationId);
+        if (isStillCurrent()) setSaveStatus('saved');
+      } catch (error: unknown) {
+        const errObj = error as { code?: string; message?: string };
+        // Fallback: if live firestore.rules have not been deployed yet with triggerTests/evalChecklist,
+        // save the base skill fields so the user's work is not lost.
+        if (errObj?.code === 'permission-denied' || String(errObj?.message).includes('permission')) {
+          try {
+            await writeSkillPayload(baseData, targetUser, targetSkillId, effectiveGenerationId);
+            console.warn(
+              'Firestore rejected triggerTests/evalChecklist; saved base skill fields instead. Publish updated firestore.rules to persist evals.'
+            );
+            if (isStillCurrent()) setSaveStatus('saved-partial');
+            return;
+          } catch (fallbackError) {
+            console.error('Fallback Firestore save failed:', fallbackError);
+          }
+        } else {
+          console.error('Error saving skill to Firestore:', error);
+        }
+        if (isStillCurrent()) setSaveStatus('error');
+      }
+    },
+    [writeSkillPayload]
+  );
+
+  const handleSendMessage = useCallback(
+    async (text: string) => {
+      const activeUser = userRef.current;
+      if (!activeUser) {
+        await handleLogin();
+        return;
+      }
+
+      const activeSkillId = currentSkillIdRef.current;
+      const activeArtifacts = currentArtifactsRef.current;
+
+      cancelActiveGeneration();
+      const requestId = generationIdRef.current;
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      // Build requestHistory locally so failed follow-up turns never pollute historyRef
+      const requestHistory: ConversationTurn[] =
+        historyRef.current.length === 0 && activeArtifacts
+          ? [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: `Load the skill "${activeArtifacts.skillName}" and use it as context for further modifications.`,
+                  },
+                ],
+              },
+              { role: 'model', parts: [{ text: JSON.stringify(activeArtifacts) }] },
+            ]
+          : [...historyRef.current];
+
+      setMessages((prev) => [...prev, { role: 'user', text }]);
+      setIsLoading(true);
+      const startedAt = Date.now();
+      setGenerationProgress({
+        activeStage: 'connecting',
+        completedStages: [],
+        detail: 'Sending request to Vertex AI…',
+        artifactFiles: [],
+        streamedChars: 0,
+        startedAt,
       });
-      if (expectedGenerationId === undefined || generationIdRef.current === expectedGenerationId) {
-        setCurrentSkillId(docRef.id);
-      }
-    }
-  };
 
-  const saveSkillToFirestore = async (
-    newArtifacts: SkillArtifacts,
-    targetUser: User | null = user,
-    targetSkillId: string | null = currentSkillId,
-    expectedGenerationId?: number
-  ) => {
-    if (!targetUser) return;
-    if (expectedGenerationId !== undefined && generationIdRef.current !== expectedGenerationId) {
-      return;
-    }
-    setSaveStatus('saving');
+      try {
+        const idToken = await activeUser.getIdToken();
+        if (generationIdRef.current !== requestId) return;
 
-    const baseData = {
-      skillName: newArtifacts.skillName,
-      folderStructure: JSON.stringify(newArtifacts.folderStructure),
-      skillMdContent: newArtifacts.skillMdContent,
-      optionalArtifacts: JSON.stringify(newArtifacts.optionalArtifacts),
-      samplePromptText: newArtifacts.samplePromptText,
-      messageToUser: newArtifacts.messageToUser,
-    };
+        const jsonText = await generateSkillResponseStream(
+          selectedModel,
+          requestHistory,
+          text,
+          (payload) => {
+            if (generationIdRef.current !== requestId) return;
+            setGenerationProgress((prev) => ({
+              ...payload,
+              startedAt: prev?.startedAt ?? startedAt,
+            }));
+          },
+          { idToken, signal: controller.signal }
+        );
 
-    const fullData = {
-      ...baseData,
-      triggerTests: JSON.stringify(newArtifacts.triggerTests),
-      evalChecklist: JSON.stringify(newArtifacts.evalChecklist),
-    };
+        if (generationIdRef.current !== requestId) return;
 
-    const isStillCurrent = () =>
-      expectedGenerationId === undefined || generationIdRef.current === expectedGenerationId;
+        if (jsonText && jsonText.trim()) {
+          try {
+            setGenerationProgress((prev) => ({
+              activeStage: 'validating',
+              completedStages: Array.from(
+                new Set([
+                  ...(prev?.completedStages ?? []),
+                  'thinking',
+                  'structure',
+                  'skill_md',
+                  'artifacts',
+                  'evals',
+                  'summary',
+                ])
+              ),
+              detail: 'Validating SKILL.md spec, links & security…',
+              skillName: prev?.skillName,
+              artifactFiles: prev?.artifactFiles ?? [],
+              streamedChars: jsonText.length,
+              startedAt: prev?.startedAt ?? startedAt,
+            }));
 
-    try {
-      await writeSkillPayload(fullData, targetUser, targetSkillId, expectedGenerationId);
-      if (isStillCurrent()) setSaveStatus('saved');
-    } catch (error: any) {
-      // Fallback: if live firestore.rules have not been deployed yet with triggerTests/evalChecklist,
-      // save the base skill fields so the user's work is not lost.
-      if (error?.code === 'permission-denied' || String(error?.message).includes('permission')) {
-        try {
-          await writeSkillPayload(baseData, targetUser, targetSkillId, expectedGenerationId);
-          console.warn(
-            'Firestore rejected triggerTests/evalChecklist; saved base skill fields instead. Publish updated firestore.rules to persist evals.'
-          );
-          if (isStillCurrent()) setSaveStatus('saved-partial');
+            const artifacts = parseSkillArtifacts(jsonText);
+
+            const warnings = validateSkillMd(
+              artifacts.skillMdContent,
+              artifacts.skillName,
+              artifacts.optionalArtifacts
+            );
+
+            if (generationIdRef.current !== requestId) return;
+
+            // Commit artifacts, history, and chat message synchronously together before persistence
+            setCurrentArtifacts(artifacts);
+            historyRef.current = [
+              ...requestHistory,
+              { role: 'user', parts: [{ text }] },
+              { role: 'model', parts: [{ text: jsonText }] },
+            ];
+            setMessages((prev) => [
+              ...prev,
+              {
+                role: 'model',
+                text: artifacts.messageToUser,
+                artifacts,
+                validationWarnings: warnings.length > 0 ? warnings : undefined,
+              },
+            ]);
+
+            setGenerationProgress((prev) => ({
+              activeStage: 'saving',
+              completedStages: Array.from(new Set([...(prev?.completedStages ?? []), 'validating'])),
+              detail: 'Saving skill to Firestore…',
+              skillName: artifacts.skillName,
+              artifactFiles: prev?.artifactFiles ?? [],
+              streamedChars: jsonText.length,
+              startedAt: prev?.startedAt ?? startedAt,
+            }));
+            await saveSkillToFirestore(artifacts, activeUser, activeSkillId, requestId);
+          } catch (parseError) {
+            if (generationIdRef.current !== requestId) return;
+            console.error('Failed to parse or validate JSON response:', parseError);
+            setMessages((prev) => [
+              ...prev,
+              {
+                role: 'model',
+                text: 'I encountered an error generating the structured artifacts. Please try again or rephrase your request.',
+              },
+            ]);
+          }
+        } else {
+          setMessages((prev) => [
+            ...prev,
+            {
+              role: 'model',
+              text: 'The AI returned an empty response (it may have been filtered). Please rephrase your request and try again.',
+            },
+          ]);
+        }
+      } catch (error: unknown) {
+        if (
+          generationIdRef.current !== requestId ||
+          (error instanceof Error && error.name === 'AbortError')
+        ) {
           return;
-        } catch (fallbackError) {
-          console.error('Fallback Firestore save failed:', fallbackError);
         }
-      } else {
-        console.error('Error saving skill to Firestore:', error);
-      }
-      if (isStillCurrent()) setSaveStatus('error');
-    }
-  };
 
-  const handleSendMessage = async (text: string) => {
-    if (!user) {
-      await handleLogin();
-      return;
-    }
+        console.error('API Error:', error);
 
-    const activeUser = user;
-    const activeSkillId = currentSkillId;
+        let errorMessage = `Sorry, there was an error communicating with the AI: ${
+          error instanceof Error ? error.message : 'Unknown error'
+        }. Please try again.`;
 
-    cancelActiveGeneration();
-    const requestId = generationIdRef.current;
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    if (historyRef.current.length === 0 && currentArtifacts) {
-      historyRef.current = [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: `Load the skill "${currentArtifacts.skillName}" and use it as context for further modifications.`,
-            },
-          ],
-        },
-        { role: 'model', parts: [{ text: JSON.stringify(currentArtifacts) }] },
-      ];
-    }
-
-    const requestHistory = [...historyRef.current];
-
-    setMessages((prev) => [...prev, { role: 'user', text }]);
-    setIsLoading(true);
-    const startedAt = Date.now();
-    setGenerationProgress({
-      activeStage: 'connecting',
-      completedStages: [],
-      detail: 'Sending request to Vertex AI…',
-      artifactFiles: [],
-      streamedChars: 0,
-      startedAt,
-    });
-
-    try {
-      const idToken = await activeUser.getIdToken();
-      if (generationIdRef.current !== requestId) return;
-
-      const jsonText = await generateSkillResponseStream(
-        selectedModel,
-        requestHistory,
-        text,
-        (payload) => {
-          if (generationIdRef.current !== requestId) return;
-          setGenerationProgress((prev) => ({
-            ...payload,
-            startedAt: prev?.startedAt ?? startedAt,
-          }));
-        },
-        { idToken, signal: controller.signal }
-      );
-
-      if (generationIdRef.current !== requestId) return;
-
-      if (jsonText && jsonText.trim()) {
-        try {
-          setGenerationProgress((prev) => ({
-            activeStage: 'validating',
-            completedStages: Array.from(
-              new Set([
-                ...(prev?.completedStages ?? []),
-                'thinking',
-                'structure',
-                'skill_md',
-                'artifacts',
-                'evals',
-                'summary',
-              ])
-            ),
-            detail: 'Validating SKILL.md spec, links & security…',
-            skillName: prev?.skillName,
-            artifactFiles: prev?.artifactFiles ?? [],
-            streamedChars: jsonText.length,
-            startedAt: prev?.startedAt ?? startedAt,
-          }));
-
-          const artifacts = parseSkillArtifacts(jsonText);
-
-          const warnings = validateSkillMd(
-            artifacts.skillMdContent,
-            artifacts.skillName,
-            artifacts.optionalArtifacts
-          );
-
-          if (generationIdRef.current !== requestId) return;
-
-          setCurrentArtifacts(artifacts);
-          historyRef.current = [
-            ...requestHistory,
-            { role: 'user', parts: [{ text }] },
-            { role: 'model', parts: [{ text: jsonText }] },
-          ];
-
-          setGenerationProgress((prev) => ({
-            activeStage: 'saving',
-            completedStages: Array.from(new Set([...(prev?.completedStages ?? []), 'validating'])),
-            detail: 'Saving skill to Firestore…',
-            skillName: artifacts.skillName,
-            artifactFiles: prev?.artifactFiles ?? [],
-            streamedChars: jsonText.length,
-            startedAt: prev?.startedAt ?? startedAt,
-          }));
-          await saveSkillToFirestore(artifacts, activeUser, activeSkillId, requestId);
-
-          if (generationIdRef.current !== requestId) return;
-
-          setMessages((prev) => [
-            ...prev,
-            {
-              role: 'model',
-              text: artifacts.messageToUser,
-              artifacts,
-              validationWarnings: warnings.length > 0 ? warnings : undefined,
-            },
-          ]);
-        } catch (parseError) {
-          if (generationIdRef.current !== requestId) return;
-          console.error('Failed to parse or validate JSON response:', parseError);
-          setMessages((prev) => [
-            ...prev,
-            {
-              role: 'model',
-              text: 'I encountered an error generating the structured artifacts. Please try again or rephrase your request.',
-            },
-          ]);
+        if (error instanceof ApiError) {
+          if (error.code === 'RATE_LIMITED' || error.status === 429) {
+            errorMessage =
+              'Rate limit or Gemini API quota exceeded. Please wait a moment and try again, or check your quota and billing settings.';
+          } else if (error.code === 'AUTH_ERROR') {
+            errorMessage =
+              'The server\'s Google Cloud credentials don\'t have access to Vertex AI. Ensure the deployed service account has the "Vertex AI User" (roles/aiplatform.user) role and that the Vertex AI API is enabled on the project.';
+          } else if (error.code === 'UNAUTHENTICATED' || error.status === 401) {
+            errorMessage = 'Your sign-in session expired or is missing. Please sign in again and retry.';
+          } else if (error.code === 'EMPTY_RESPONSE') {
+            errorMessage =
+              'The AI returned an empty response (it may have been filtered). Please rephrase your request and try again.';
+          }
         }
-      } else {
+
         setMessages((prev) => [
           ...prev,
           {
             role: 'model',
-            text: 'The AI returned an empty response (it may have been filtered). Please rephrase your request and try again.',
+            text: errorMessage,
           },
         ]);
-      }
-    } catch (error: unknown) {
-      if (
-        generationIdRef.current !== requestId ||
-        (error instanceof Error && error.name === 'AbortError')
-      ) {
-        return;
-      }
-
-      console.error('API Error:', error);
-
-      let errorMessage = `Sorry, there was an error communicating with the AI: ${
-        error instanceof Error ? error.message : 'Unknown error'
-      }. Please try again.`;
-
-      if (error instanceof ApiError) {
-        if (error.code === 'RATE_LIMITED' || error.status === 429) {
-          errorMessage =
-            'Rate limit or Gemini API quota exceeded. Please wait a moment and try again, or check your quota and billing settings.';
-        } else if (error.code === 'AUTH_ERROR') {
-          errorMessage =
-            'The server\'s Google Cloud credentials don\'t have access to Vertex AI. Ensure the deployed service account has the "Vertex AI User" (roles/aiplatform.user) role and that the Vertex AI API is enabled on the project.';
-        } else if (error.code === 'UNAUTHENTICATED' || error.status === 401) {
-          errorMessage = 'Your sign-in session expired or is missing. Please sign in again and retry.';
-        } else if (error.code === 'EMPTY_RESPONSE') {
-          errorMessage =
-            'The AI returned an empty response (it may have been filtered). Please rephrase your request and try again.';
+      } finally {
+        if (generationIdRef.current === requestId) {
+          abortControllerRef.current = null;
+          setIsLoading(false);
+          setGenerationProgress(null);
         }
       }
-
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'model',
-          text: errorMessage,
-        },
-      ]);
-    } finally {
-      if (generationIdRef.current === requestId) {
-        abortControllerRef.current = null;
-        setIsLoading(false);
-        setGenerationProgress(null);
-      }
-    }
-  };
+    },
+    [cancelActiveGeneration, handleLogin, saveSkillToFirestore, selectedModel]
+  );
 
   const handleDeleteSkill = async (skillId: string) => {
     try {
       await deleteDoc(doc(db, 'skills', skillId));
-      if (currentSkillId === skillId) {
+      if (currentSkillIdRef.current === skillId) {
         cancelActiveGeneration();
         setCurrentSkillId(null);
+        setSaveStatus('idle');
       }
     } catch (error) {
       console.error('Error deleting skill:', error);
@@ -567,37 +594,29 @@ export default function App() {
   };
 
   const handleLoadSkill = (skill: SavedSkillDoc) => {
+    let loadedArtifacts: SkillArtifacts;
     try {
-      cancelActiveGeneration();
-      const parseField = <T,>(value: unknown, fallback: T): T => {
-        if (value === undefined || value === null) return fallback;
-        return typeof value === 'string' ? (JSON.parse(value) as T) : (value as T);
-      };
-      const loadedArtifacts: SkillArtifacts = {
-        skillName: typeof skill.skillName === 'string' && skill.skillName ? skill.skillName : 'agent-skill',
-        folderStructure: parseField(skill.folderStructure, []),
-        skillMdContent: typeof skill.skillMdContent === 'string' ? skill.skillMdContent : '',
-        optionalArtifacts: parseField(skill.optionalArtifacts, []),
-        samplePromptText: typeof skill.samplePromptText === 'string' ? skill.samplePromptText : '',
-        triggerTests: parseField(skill.triggerTests, []),
-        evalChecklist: parseField(skill.evalChecklist, []),
-        messageToUser: typeof skill.messageToUser === 'string' ? skill.messageToUser : '',
-      };
-      setCurrentArtifacts(loadedArtifacts);
-      setCurrentSkillId(skill.id);
-      setSaveStatus('saved');
-      setMessages([
-        {
-          role: 'model',
-          text: `Loaded saved skill \`${loadedArtifacts.skillName}\`\n\n---\n\n${loadedArtifacts.messageToUser}`,
-          artifacts: loadedArtifacts,
-        },
-      ]);
-      historyRef.current = [];
-      setShowSavedSkills(false);
+      loadedArtifacts = parseSavedSkillDoc(skill);
     } catch (error) {
       console.error('Error loading skill:', error);
+      setLoadError(`Could not load "${skill.skillName || 'this skill'}" because its stored data is malformed.`);
+      return;
     }
+
+    setLoadError(null);
+    cancelActiveGeneration();
+    setCurrentArtifacts(loadedArtifacts);
+    setCurrentSkillId(skill.id);
+    setSaveStatus('saved');
+    setMessages([
+      {
+        role: 'model',
+        text: `Loaded saved skill \`${loadedArtifacts.skillName}\`\n\n---\n\n${loadedArtifacts.messageToUser}`,
+        artifacts: loadedArtifacts,
+      },
+    ]);
+    historyRef.current = [];
+    setShowSavedSkills(false);
   };
 
   return (
@@ -775,7 +794,10 @@ export default function App() {
           <dialog
             ref={savedDialogRef}
             aria-labelledby="saved-skills-title"
-            onClose={() => setShowSavedSkills(false)}
+            onClose={() => {
+              setShowSavedSkills(false);
+              setLoadError(null);
+            }}
             className="app-dialog"
             {...({ closedby: 'any' } as Record<string, string>)}
           >
@@ -795,6 +817,21 @@ export default function App() {
                 </button>
               </div>
               <div className="flex-1 overflow-y-auto p-4">
+                {loadError && (
+                  <div
+                    role="alert"
+                    className="mb-3 px-3 py-2 rounded-md bg-red-950/60 border border-red-800/70 text-xs text-red-200 flex items-center justify-between gap-2"
+                  >
+                    <span>{loadError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setLoadError(null)}
+                      className="text-red-300 hover:text-white underline shrink-0"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
                 {savedSkills.length === 0 ? (
                   <p className="text-zinc-500 text-sm text-center py-8">No saved skills found.</p>
                 ) : (

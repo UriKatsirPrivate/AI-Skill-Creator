@@ -1,8 +1,6 @@
 import yaml from 'js-yaml';
 import type { OptionalArtifact } from '../types';
 
-export type OptionalArtifactLike = OptionalArtifact;
-
 export const PORTABLE_FRONTMATTER_KEYS = new Set([
   'name',
   'description',
@@ -29,7 +27,7 @@ const SECRET_PATTERNS: { label: string; regex: RegExp }[] = [
   { label: 'Private key block', regex: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/ },
 ];
 
-const UNSCOPED_INTERPRETERS = new Set([
+const RAW_SHELL_COMMANDS = new Set([
   'sh',
   'bash',
   'zsh',
@@ -38,20 +36,15 @@ const UNSCOPED_INTERPRETERS = new Set([
   'cmd',
   'powershell',
   'pwsh',
-  'python',
-  'python3',
-  'node',
-  'perl',
-  'ruby',
-  'php',
   'eval',
   'exec',
-  'curl',
-  'wget',
-  'xargs',
-  'env',
 ]);
 
+const NETWORK_OR_WRAPPER_COMMANDS = new Set(['curl', 'wget', 'xargs', 'env']);
+
+const SCRIPTING_INTERPRETERS = new Set(['python', 'python3', 'node', 'perl', 'ruby', 'php']);
+
+const INLINE_EXEC_FLAG_REGEX = /(?:^|\s)(?:-[a-zA-Z]*[cer]|--eval)(?:\s|=|$)/;
 const SHELL_CHAIN_METACHARS = /(?:;|&&|\|\||\||`|\$\()/;
 const FRONTMATTER_REGEX = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
 const MAX_FRONTMATTER_BYTES = 16_384;
@@ -86,27 +79,92 @@ function stripFencedCodeBlocks(markdown: string): string {
   return markdown.replace(/```[\s\S]*?```/g, '');
 }
 
-function extractAllowedToolEntries(allowedTools: unknown): string[] {
-  const entries: string[] = [];
-  if (typeof allowedTools === 'string') {
-    const matches = allowedTools.match(/[A-Za-z0-9_-]+(?:\([^)]*\))?/g);
-    if (matches) entries.push(...matches);
-  } else if (Array.isArray(allowedTools)) {
+interface ParsedToolEntry {
+  raw: string;
+  unbalanced: boolean;
+}
+
+/**
+ * Parses string or array `allowed-tools` entries while tracking parenthesis depth
+ * so nested parentheses inside `Bash(...)` (e.g. `%(refname)` or `$(...)`) are not truncated.
+ */
+function extractAllowedToolEntries(allowedTools: unknown): ParsedToolEntry[] {
+  const entries: ParsedToolEntry[] = [];
+
+  if (Array.isArray(allowedTools)) {
     for (const item of allowedTools) {
-      if (typeof item === 'string') entries.push(item.trim());
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      let depth = 0;
+      let unbalanced = false;
+      for (const ch of trimmed) {
+        if (ch === '(') depth++;
+        else if (ch === ')') {
+          depth--;
+          if (depth < 0) unbalanced = true;
+        }
+      }
+      if (depth !== 0) unbalanced = true;
+      entries.push({ raw: trimmed, unbalanced });
     }
+    return entries;
   }
+
+  if (typeof allowedTools !== 'string') return entries;
+
+  const src = allowedTools;
+  const len = src.length;
+  let i = 0;
+
+  while (i < len) {
+    // Skip whitespace and commas between tool specs
+    while (i < len && /[\s,]/.test(src[i])) i++;
+    if (i >= len) break;
+
+    const start = i;
+    // Read tool identifier
+    while (i < len && /[A-Za-z0-9_-]/.test(src[i])) i++;
+    if (i === start) {
+      i++;
+      continue;
+    }
+
+    let unbalanced = false;
+    if (i < len && src[i] === '(') {
+      let depth = 0;
+      while (i < len) {
+        if (src[i] === '(') depth++;
+        else if (src[i] === ')') {
+          depth--;
+          if (depth === 0) {
+            i++;
+            break;
+          }
+        }
+        i++;
+      }
+      if (depth !== 0) {
+        unbalanced = true;
+      }
+    }
+
+    entries.push({ raw: src.slice(start, i).trim(), unbalanced });
+  }
+
   return entries;
 }
 
 export function hasUnscopedBash(allowedTools: unknown): boolean {
   const entries = extractAllowedToolEntries(allowedTools);
 
-  return entries.some((entry) => {
-    const trimmed = entry.trim();
-    if (/^Bash$/i.test(trimmed)) return true;
+  return entries.some(({ raw, unbalanced }) => {
+    if (/^Bash$/i.test(raw)) return true;
 
-    const match = /^Bash\(([\s\S]*)\)$/i.exec(trimmed);
+    // Fail closed on any unbalanced Bash(...) rule
+    if (unbalanced && /^Bash\(/i.test(raw)) return true;
+
+    const match = /^Bash\(([\s\S]*)\)$/i.exec(raw);
     if (!match) return false;
 
     const inner = match[1].trim();
@@ -116,13 +174,17 @@ export function hasUnscopedBash(allowedTools: unknown): boolean {
 
     // Extract leading command token (strip optional path prefix like /bin/sh or trailing :*)
     const firstToken = inner.split(/[\s:]+/)[0]?.replace(/^.*\//, '').toLowerCase() ?? '';
-    if (UNSCOPED_INTERPRETERS.has(firstToken)) {
-      // Allow only strictly pinned non-wildcard script invocations if ever needed; flag bare or wildcarded shells/interpreters
-      if (inner.includes('*') || inner.trim().toLowerCase() === firstToken || /^[^ ]+:\*$/.test(inner)) {
-        return true;
-      }
-      // Flag raw shells (sh, bash, zsh, etc.) and eval/exec unconditionally
-      if (['sh', 'bash', 'zsh', 'dash', 'fish', 'cmd', 'powershell', 'pwsh', 'eval', 'exec'].includes(firstToken)) {
+
+    if (RAW_SHELL_COMMANDS.has(firstToken)) return true;
+    if (NETWORK_OR_WRAPPER_COMMANDS.has(firstToken)) return true;
+
+    if (SCRIPTING_INTERPRETERS.has(firstToken)) {
+      if (
+        inner.includes('*') ||
+        inner.toLowerCase() === firstToken ||
+        /^[^ ]+:\*$/.test(inner) ||
+        INLINE_EXEC_FLAG_REGEX.test(inner.slice(firstToken.length))
+      ) {
         return true;
       }
     }
@@ -154,7 +216,7 @@ export function validateSkillMd(
   if (yamlString.length > MAX_FRONTMATTER_BYTES) {
     return [`YAML frontmatter exceeds maximum allowed size (${MAX_FRONTMATTER_BYTES} characters).`];
   }
-  const anchorAliasCount = (yamlString.match(/(?:^|\s)[&*][A-Za-z0-9_-]+/gm) ?? []).length;
+  const anchorAliasCount = (yamlString.match(/(?:^|[\s\[{,:])[&*][A-Za-z0-9_-]+/gm) ?? []).length;
   if (anchorAliasCount > MAX_YAML_ANCHORS_OR_ALIASES) {
     return ['YAML frontmatter contains too many anchors or aliases.'];
   }

@@ -55,6 +55,7 @@ const PROGRESS_STEPS: { id: GenerationStageId; label: string }[] = [
   { id: 'evals', label: 'Building trigger tests & checklist' },
   { id: 'summary', label: 'Writing response summary' },
   { id: 'validating', label: 'Validating spec & security' },
+  { id: 'saving', label: 'Saving to Firestore' },
 ];
 
 const MARKDOWN_COMPONENTS: Components = {
@@ -247,12 +248,8 @@ function LoadingProgressBubble({ progress }: { progress: GenerationProgress | nu
 
         <ol className="space-y-1.5 text-xs">
           {PROGRESS_STEPS.map((step) => {
-            const isDone =
-              progress?.completedStages.includes(step.id) ||
-              (step.id === 'validating' && progress?.activeStage === 'saving');
-            const isActive =
-              progress?.activeStage === step.id ||
-              (step.id === 'validating' && progress?.activeStage === 'saving');
+            const isDone = Boolean(progress?.completedStages.includes(step.id));
+            const isActive = !isDone && progress?.activeStage === step.id;
 
             return (
               <li key={step.id} className="space-y-1">
@@ -278,9 +275,7 @@ function LoadingProgressBubble({ progress }: { progress: GenerationProgress | nu
                           : 'text-zinc-600'
                     )}
                   >
-                    {step.id === 'validating' && progress?.activeStage === 'saving'
-                      ? 'Saving to Firestore…'
-                      : step.label}
+                    {step.label}
                   </span>
                   {step.id === 'structure' && progress?.skillName && (
                     <code className="px-1.5 py-0.5 text-[10px] font-mono bg-zinc-800 border border-zinc-700/80 text-sky-300 rounded">

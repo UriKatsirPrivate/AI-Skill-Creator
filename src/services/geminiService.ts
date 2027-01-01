@@ -36,6 +36,43 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   return new ApiError(errorMessage || `Request failed with status ${res.status}`, res.status, errorCode);
 }
 
+async function postGenerateRequest(
+  model: AllowedModel,
+  history: ConversationTurn[],
+  message: string,
+  options: GenerateRequestOptions,
+  extraHeaders?: Record<string, string>
+): Promise<Response> {
+  const res = await fetch('/api/generate', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${options.idToken}`,
+      ...extraHeaders,
+    },
+    body: JSON.stringify({ model, history, message }),
+    signal: options.signal,
+  });
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  return res;
+}
+
+async function parseJsonTextResponse(res: Response): Promise<string> {
+  let data: unknown;
+  try {
+    data = await res.json();
+  } catch {
+    throw new ApiError('Malformed JSON response from server.', 502, 'INTERNAL_ERROR');
+  }
+  const text = (data as { text?: unknown })?.text;
+  if (typeof text !== 'string' || !text.trim()) {
+    throw new ApiError('The AI model returned an empty response.', 502, 'EMPTY_RESPONSE');
+  }
+  return text;
+}
+
 export interface GenerateRequestOptions {
   idToken: string;
   signal?: AbortSignal;
@@ -47,23 +84,8 @@ export async function generateSkillResponse(
   message: string,
   options: GenerateRequestOptions
 ): Promise<string> {
-  const res = await fetch('/api/generate', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${options.idToken}`,
-    },
-    body: JSON.stringify({ model, history, message }),
-    signal: options.signal,
-  });
-  if (!res.ok) {
-    throw await parseErrorResponse(res);
-  }
-  const data = await res.json();
-  if (typeof data?.text !== 'string' || !data.text.trim()) {
-    throw new ApiError('The AI model returned an empty response.', 502, 'EMPTY_RESPONSE');
-  }
-  return data.text;
+  const res = await postGenerateRequest(model, history, message, options);
+  return parseJsonTextResponse(res);
 }
 
 export async function generateSkillResponseStream(
@@ -73,35 +95,21 @@ export async function generateSkillResponseStream(
   onProgress: (payload: StreamProgressPayload) => void,
   options: GenerateRequestOptions
 ): Promise<string> {
-  const res = await fetch('/api/generate', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-      Authorization: `Bearer ${options.idToken}`,
-    },
-    body: JSON.stringify({ model, history, message }),
-    signal: options.signal,
+  const res = await postGenerateRequest(model, history, message, options, {
+    Accept: 'text/event-stream',
   });
-
-  if (!res.ok) {
-    throw await parseErrorResponse(res);
-  }
 
   // Fallback if proxy/server returned standard JSON
   const contentType = res.headers.get('content-type') || '';
   if (!contentType.includes('text/event-stream') || !res.body) {
-    const data = await res.json();
-    if (typeof data?.text !== 'string' || !data.text.trim()) {
-      throw new ApiError('The AI model returned an empty response.', 502, 'EMPTY_RESPONSE');
-    }
-    return data.text;
+    return parseJsonTextResponse(res);
   }
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let finalText: string | null = null;
+  let streamCompleted = false;
 
   const processFrame = (rawFrame: string) => {
     const lines = rawFrame.split(/\r?\n/);
@@ -118,41 +126,62 @@ export async function generateSkillResponseStream(
 
     if (dataLines.length === 0) return;
     const rawData = dataLines.join('\n');
-    const parsed = JSON.parse(rawData);
+    let parsed: Record<string, unknown>;
+    try {
+      const value = JSON.parse(rawData);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error('Non-object event payload');
+      }
+      parsed = value as Record<string, unknown>;
+    } catch {
+      throw new ApiError('Malformed event payload from server.', 502, 'INTERNAL_ERROR');
+    }
 
     if (eventName === 'progress') {
-      onProgress(parsed as StreamProgressPayload);
+      onProgress(parsed as unknown as StreamProgressPayload);
     } else if (eventName === 'done') {
-      finalText = typeof parsed?.text === 'string' ? parsed.text : '';
+      finalText = typeof parsed.text === 'string' ? parsed.text : '';
     } else if (eventName === 'error') {
       throw new ApiError(
-        typeof parsed?.error === 'string' ? parsed.error : 'Generation failed',
-        typeof parsed?.status === 'number' ? parsed.status : undefined,
-        typeof parsed?.code === 'string' ? (parsed.code as ApiErrorCode) : undefined
+        typeof parsed.error === 'string' ? parsed.error : 'Generation failed',
+        typeof parsed.status === 'number' ? parsed.status : undefined,
+        typeof parsed.code === 'string' ? (parsed.code as ApiErrorCode) : undefined
       );
     }
   };
 
   const frameDelimiter = /\r?\n\r?\n/;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    let match = frameDelimiter.exec(buffer);
-    while (match !== null) {
-      const frame = buffer.slice(0, match.index);
-      buffer = buffer.slice(match.index + match[0].length);
-      if (frame.trim()) {
-        processFrame(frame);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        streamCompleted = true;
+        break;
       }
-      match = frameDelimiter.exec(buffer);
-    }
-  }
+      buffer += decoder.decode(value, { stream: true });
 
-  if (buffer.trim()) {
-    processFrame(buffer);
+      let match = frameDelimiter.exec(buffer);
+      while (match !== null) {
+        const frame = buffer.slice(0, match.index);
+        buffer = buffer.slice(match.index + match[0].length);
+        if (frame.trim()) {
+          processFrame(frame);
+        }
+        match = frameDelimiter.exec(buffer);
+      }
+    }
+
+    // Flush any remaining buffered multibyte UTF-8 bytes
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      processFrame(buffer);
+    }
+  } finally {
+    if (!streamCompleted) {
+      reader.cancel().catch(() => {});
+    }
+    reader.releaseLock();
   }
 
   if (finalText === null) {
